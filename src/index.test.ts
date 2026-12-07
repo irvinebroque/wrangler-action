@@ -3,15 +3,25 @@ import * as github from "@actions/github";
 import { beforeEach, describe, expect, it, vi } from "vitest";
 import * as cf from "./cf";
 import * as gh from "./github";
-import { resolveExecutionPlan, run, type ActionInputs } from "./index";
+import {
+	MAX_COMMAND_OUTPUT_BYTES,
+	resolveExecutionPlan,
+	resolveWorkingDirectory,
+	run,
+	truncateOutput,
+	type ActionInputs,
+} from "./index";
 
 vi.mock("@actions/core", () => ({
 	getInput: vi.fn(),
+	getBooleanInput: vi.fn(),
 	setOutput: vi.fn(),
+	setSecret: vi.fn(),
 	setFailed: vi.fn(),
 	notice: vi.fn(),
 	info: vi.fn(),
 	warning: vi.fn(),
+	debug: vi.fn(),
 }));
 
 vi.mock("@actions/github", () => ({
@@ -295,6 +305,14 @@ describe("run()", () => {
 			comment: "true",
 		};
 		vi.mocked(core.getInput).mockImplementation((name) => inputs[name] ?? "");
+		vi.mocked(core.getBooleanInput).mockImplementation((name) => {
+			const val = inputs[name] ?? "";
+			if (val === "true" || val === "True" || val === "TRUE") return true;
+			if (val === "false" || val === "False" || val === "FALSE") return false;
+			throw new TypeError(
+				`Input does not meet YAML 1.2 "Core Schema" specification: ${name}`,
+			);
+		});
 		(github.context as { eventName: string; payload: unknown }).eventName =
 			"push";
 		(github.context as { eventName: string; payload: unknown }).payload = {};
@@ -595,6 +613,64 @@ describe("run()", () => {
 			expect.stringContaining("pull_request_target"),
 		);
 		expect(core.setFailed).not.toHaveBeenCalled();
+	});
+
+	it("masks sensitive tokens, rejects invalid boolean comment input, and validates working-directory", async () => {
+		vi.mocked(cf.runCf).mockResolvedValue({
+			exitCode: 0,
+			stdout: "ok",
+			stderr: "",
+			entries: [],
+		});
+
+		await run();
+		expect(core.setSecret).toHaveBeenCalledWith("cf-token");
+		expect(core.setSecret).toHaveBeenCalledWith("gh-token");
+
+		vi.clearAllMocks();
+		inputs.comment = "fasle";
+		await run();
+		expect(core.setFailed).toHaveBeenCalledWith(
+			expect.stringContaining('YAML 1.2 "Core Schema"'),
+		);
+
+		vi.clearAllMocks();
+		inputs.comment = "true";
+		inputs["working-directory"] = "/path/that/does/not/exist-cf-action";
+		await run();
+		expect(core.setFailed).toHaveBeenCalledWith(
+			expect.stringContaining("does not exist"),
+		);
+		expect(() => resolveWorkingDirectory("./package.json")).toThrow(
+			/is not a directory/,
+		);
+	});
+
+	it("truncates oversized command output to stay within GitHub Actions limits", async () => {
+		const big = "a".repeat(MAX_COMMAND_OUTPUT_BYTES + 1024) + "END_MARKER";
+		const res = truncateOutput(big);
+		expect(res.truncated).toBe(true);
+		expect(Buffer.byteLength(res.value, "utf8")).toBeLessThanOrEqual(
+			MAX_COMMAND_OUTPUT_BYTES,
+		);
+		expect(res.value.endsWith("END_MARKER")).toBe(true);
+
+		vi.mocked(cf.runCf).mockResolvedValue({
+			exitCode: 0,
+			stdout: big,
+			stderr: "",
+			entries: [],
+		});
+
+		await run();
+
+		expect(core.warning).toHaveBeenCalledWith(
+			expect.stringContaining("truncated"),
+		);
+		expect(core.setOutput).toHaveBeenCalledWith(
+			"command-output",
+			expect.stringContaining("END_MARKER"),
+		);
 	});
 
 	it("sets outputs and writes summary for workers versions create", async () => {

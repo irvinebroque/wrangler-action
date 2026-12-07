@@ -1,3 +1,4 @@
+import { statSync } from "node:fs";
 import path from "node:path";
 import * as core from "@actions/core";
 import * as github from "@actions/github";
@@ -7,6 +8,7 @@ import {
 	getPositionalAfter,
 	hasFlag,
 	isPreviewNotFound,
+	maskSecretValue,
 	parseSecretsInput,
 	runCf,
 	splitArgs,
@@ -67,8 +69,10 @@ interface EventContext {
 	};
 }
 
+export const MAX_COMMAND_OUTPUT_BYTES = 256 * 1024;
+
 export function readInputs(): ActionInputs {
-	const commentRaw = core.getInput("comment").trim().toLowerCase();
+	const commentRaw = core.getInput("comment").trim();
 	return {
 		apiToken: core.getInput("api-token"),
 		accountId: core.getInput("account-id"),
@@ -79,8 +83,41 @@ export function readInputs(): ActionInputs {
 		previewName: core.getInput("preview-name").trim(),
 		secrets: parseSecretsInput(core.getInput("secrets")),
 		githubToken: core.getInput("github-token"),
-		comment: commentRaw !== "false",
+		comment: commentRaw === "" ? true : core.getBooleanInput("comment"),
 	};
+}
+
+export function resolveWorkingDirectory(workingDirectory: string): string {
+	const cwd = workingDirectory ? path.resolve(workingDirectory) : process.cwd();
+	let stats: ReturnType<typeof statSync>;
+	try {
+		stats = statSync(cwd);
+	} catch {
+		throw new Error(
+			`Working directory "${workingDirectory || cwd}" does not exist.`,
+		);
+	}
+	if (!stats.isDirectory()) {
+		throw new Error(
+			`Working directory "${workingDirectory || cwd}" is not a directory.`,
+		);
+	}
+	return cwd;
+}
+
+export function truncateOutput(
+	value: string,
+	maxBytes = MAX_COMMAND_OUTPUT_BYTES,
+): { value: string; truncated: boolean } {
+	const buf = Buffer.from(value, "utf8");
+	if (buf.byteLength <= maxBytes) {
+		return { value, truncated: false };
+	}
+	const prefix = "[output truncated to fit GitHub Actions output limits]\n";
+	const prefixBytes = Buffer.byteLength(prefix, "utf8");
+	const tailBudget = Math.max(0, maxBytes - prefixBytes);
+	const tail = buf.subarray(buf.byteLength - tailBudget).toString("utf8");
+	return { value: `${prefix}${tail}`, truncated: true };
 }
 
 export function resolveExecutionPlan(
@@ -249,9 +286,23 @@ function setOutputIfPresent(
 	}
 }
 
+function setBoundedOutput(name: string, value: string): void {
+	const { value: bounded, truncated } = truncateOutput(value);
+	if (truncated) {
+		core.warning(
+			`Output "${name}" exceeded ${MAX_COMMAND_OUTPUT_BYTES} bytes and was truncated to avoid exceeding GitHub Actions output limits.`,
+		);
+	}
+	core.setOutput(name, bounded);
+}
+
 export async function run(): Promise<void> {
 	try {
 		const inputs = readInputs();
+		maskSecretValue(inputs.apiToken);
+		maskSecretValue(process.env.CLOUDFLARE_API_TOKEN);
+		maskSecretValue(inputs.githubToken);
+
 		const plan = resolveExecutionPlan(inputs, github.context, process.env);
 
 		if (plan.skip) {
@@ -263,14 +314,23 @@ export async function run(): Promise<void> {
 			return;
 		}
 
-		const cwd = inputs.workingDirectory
-			? path.resolve(inputs.workingDirectory)
-			: process.cwd();
-
+		const cwd = resolveWorkingDirectory(inputs.workingDirectory);
 		const secrets =
 			!inputs.command && !supportsSecretsFile(plan.mode)
 				? undefined
 				: inputs.secrets;
+
+		core.debug(
+			JSON.stringify({
+				eventName: github.context.eventName,
+				mode: plan.mode,
+				args: plan.args,
+				cwd,
+				cfVersion: inputs.cfVersion || "auto",
+				isDryRun: plan.isDryRun,
+				secretCount: secrets?.length ?? 0,
+			}),
+		);
 
 		const result = await runCf({
 			args: plan.args,
@@ -281,8 +341,8 @@ export async function run(): Promise<void> {
 			secrets,
 		});
 
-		core.setOutput("command-output", result.stdout);
-		core.setOutput("command-stderr", result.stderr);
+		setBoundedOutput("command-output", result.stdout);
+		setBoundedOutput("command-stderr", result.stderr);
 
 		const alreadyDeleted =
 			result.exitCode !== 0 &&

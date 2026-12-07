@@ -2,7 +2,9 @@ import { createHash, randomUUID } from "node:crypto";
 import {
 	existsSync,
 	mkdirSync,
+	mkdtempSync,
 	readFileSync,
+	renameSync,
 	rmSync,
 	writeFileSync,
 } from "node:fs";
@@ -334,11 +336,35 @@ export function resolveLocalCfBin(cwd: string): string | null {
 	}
 }
 
-function packageSpecForVersion(version: string): string {
-	if (/^(https?:\/\/|file:|git\+|cf@)/.test(version) || version.includes("/")) {
-		return version;
+export function maskSecretValue(value: string | undefined): void {
+	if (!value) {
+		return;
 	}
-	return `cf@${version}`;
+	core.setSecret(value);
+	// GitHub Actions masks per line, so multiline secrets (e.g. PEM keys) must
+	// also register each non-empty line.
+	if (value.includes("\n") || value.includes("\r")) {
+		for (const line of value.split(/\r?\n/)) {
+			if (line.length > 0) {
+				core.setSecret(line);
+			}
+		}
+	}
+}
+
+export function packageSpecForVersion(version: string): string {
+	const trimmed = version.trim();
+	const withoutPrefix = trimmed.startsWith("cf@") ? trimmed.slice(3) : trimmed;
+	if (
+		!withoutPrefix ||
+		withoutPrefix.startsWith("-") ||
+		!/^[0-9a-zA-Z~^][0-9a-zA-Z._~^*+-]*$/.test(withoutPrefix)
+	) {
+		throw new Error(
+			`Invalid cf-version "${version}". Specify a semver version, range, or npm dist-tag for the "cf" package (for example: "1", "1.0.0", or "latest").`,
+		);
+	}
+	return `cf@${withoutPrefix}`;
 }
 
 function getTempRoot(env: NodeJS.ProcessEnv): string {
@@ -354,11 +380,63 @@ export function cfCacheDirName(spec: string): string {
 	return `${safe || "cf"}-${hash}`;
 }
 
+const SENSITIVE_NPM_ENV_KEYS = new Set([
+	"CLOUDFLARE_API_TOKEN",
+	"CLOUDFLARE_ACCOUNT_ID",
+	"GITHUB_TOKEN",
+	"INPUT_API-TOKEN",
+	"INPUT_ACCOUNT-ID",
+	"INPUT_GITHUB-TOKEN",
+	"INPUT_SECRETS",
+]);
+
+export function buildNpmInstallEnv(
+	env: NodeJS.ProcessEnv,
+	secretNames: string[] = [],
+): Record<string, string> {
+	const blocked = new Set([...SENSITIVE_NPM_ENV_KEYS, ...secretNames]);
+	const result: Record<string, string> = {};
+	for (const [key, value] of Object.entries(env)) {
+		if (value !== undefined && !blocked.has(key)) {
+			result[key] = value;
+		}
+	}
+	return result;
+}
+
+async function installCfIntoDir(
+	targetDir: string,
+	spec: string,
+	npmEnv: Record<string, string>,
+): Promise<void> {
+	mkdirSync(targetDir, { recursive: true });
+	writeFileSync(
+		path.join(targetDir, "package.json"),
+		JSON.stringify({ name: "cf-action-cli-cache", private: true }),
+	);
+	const npmCmd = process.platform === "win32" ? "npm.cmd" : "npm";
+	core.startGroup(`Installing ${spec}`);
+	try {
+		await exec.exec(
+			npmCmd,
+			["install", "--no-save", "--no-audit", "--no-fund", "--", spec],
+			{ cwd: targetDir, env: npmEnv },
+		);
+	} finally {
+		core.endGroup();
+	}
+}
+
 export async function resolveCfBin(
 	cwd: string,
 	cfVersion?: string,
 	env: NodeJS.ProcessEnv = process.env,
-): Promise<{ binPath: string; disableDelegation: boolean }> {
+	secretNames: string[] = [],
+): Promise<{
+	binPath: string;
+	disableDelegation: boolean;
+	cleanupDir?: string;
+}> {
 	if (!cfVersion) {
 		const local = resolveLocalCfBin(cwd);
 		if (local) {
@@ -368,25 +446,56 @@ export async function resolveCfBin(
 	}
 
 	const spec = packageSpecForVersion(cfVersion || DEFAULT_CF_VERSION);
+	const npmEnv = buildNpmInstallEnv(env, secretNames);
+
+	if (!env.RUNNER_TEMP) {
+		// Without an ephemeral RUNNER_TEMP (e.g. persistent self-hosted runner or
+		// local run), avoid sharing a mutable cache in os.tmpdir() across runs.
+		const ephemeralDir = mkdtempSync(path.join(os.tmpdir(), "cf-action-cli-"));
+		try {
+			await installCfIntoDir(ephemeralDir, spec, npmEnv);
+			const pkgPath = path.join(
+				ephemeralDir,
+				"node_modules",
+				"cf",
+				"package.json",
+			);
+			return {
+				binPath: readCfBinFromPackageJson(pkgPath),
+				disableDelegation: Boolean(cfVersion),
+				cleanupDir: ephemeralDir,
+			};
+		} catch (error) {
+			rmSync(ephemeralDir, { recursive: true, force: true });
+			throw error;
+		}
+	}
+
 	const cacheKey = cfCacheDirName(spec);
-	const installDir = path.join(getTempRoot(env), "cf-action-cli", cacheKey);
+	const cacheRoot = path.join(env.RUNNER_TEMP, "cf-action-cli");
+	const installDir = path.join(cacheRoot, cacheKey);
 	const cachedPkg = path.join(installDir, "node_modules", "cf", "package.json");
 
 	if (!existsSync(cachedPkg)) {
-		mkdirSync(installDir, { recursive: true });
-		if (!existsSync(path.join(installDir, "package.json"))) {
-			writeFileSync(
-				path.join(installDir, "package.json"),
-				JSON.stringify({ name: "cf-action-cli-cache", private: true }),
-			);
+		mkdirSync(cacheRoot, { recursive: true });
+		const stagingDir = path.join(cacheRoot, `${cacheKey}.tmp-${randomUUID()}`);
+		try {
+			await installCfIntoDir(stagingDir, spec, npmEnv);
+			try {
+				renameSync(stagingDir, installDir);
+			} catch {
+				// Another step in the same job may have populated installDir first.
+				if (!existsSync(cachedPkg)) {
+					rmSync(installDir, { recursive: true, force: true });
+					renameSync(stagingDir, installDir);
+				} else {
+					rmSync(stagingDir, { recursive: true, force: true });
+				}
+			}
+		} catch (error) {
+			rmSync(stagingDir, { recursive: true, force: true });
+			throw error;
 		}
-		core.info(`Installing ${spec}...`);
-		const npmCmd = process.platform === "win32" ? "npm.cmd" : "npm";
-		await exec.exec(
-			npmCmd,
-			["install", "--no-save", "--no-audit", "--no-fund", spec],
-			{ cwd: installDir },
-		);
 	} else {
 		core.info(`Using cached ${spec} from ${installDir}`);
 	}
@@ -409,6 +518,7 @@ export function writeSecretsFile(
 		if (value === undefined) {
 			missing.push(name);
 		} else {
+			maskSecretValue(value);
 			secrets[name] = value;
 		}
 	}
@@ -419,7 +529,10 @@ export function writeSecretsFile(
 	}
 	mkdirSync(tempDir, { recursive: true });
 	const filePath = path.join(tempDir, `cf-secrets-${randomUUID()}.json`);
-	writeFileSync(filePath, JSON.stringify(secrets), { mode: 0o600 });
+	writeFileSync(filePath, JSON.stringify(secrets), {
+		mode: 0o600,
+		flag: "wx",
+	});
 	return filePath;
 }
 
@@ -490,29 +603,38 @@ export async function runCf(options: RunCfOptions): Promise<CfResult> {
 
 	assertNoLegacyWranglerOnly(options.cwd, args);
 
+	const needsSecretsFile =
+		Boolean(options.secrets && options.secrets.length > 0) &&
+		!hasFlag(args, ["--secrets-file"]);
+	if (options.secrets && options.secrets.length > 0) {
+		const mode = classifyCommand(args);
+		if (!supportsSecretsFile(mode)) {
+			throw new Error(
+				`The "secrets" input is only supported for deploy, previews deploy, and workers versions create commands (got: cf ${args.join(" ")}).`,
+			);
+		}
+	}
+
 	const tempDir = getTempRoot(baseEnv);
 	const outputFile = path.join(tempDir, `cf-output-${randomUUID()}.ndjson`);
 	let secretsFile: string | undefined;
+	let cleanupCliDir: string | undefined;
 
 	try {
-		if (options.secrets && options.secrets.length > 0) {
-			const mode = classifyCommand(args);
-			if (!supportsSecretsFile(mode)) {
-				throw new Error(
-					`The "secrets" input is only supported for deploy, previews deploy, and workers versions create commands (got: cf ${args.join(" ")}).`,
-				);
-			}
-			if (!hasFlag(args, ["--secrets-file"])) {
-				secretsFile = writeSecretsFile(tempDir, options.secrets, baseEnv);
-				args.push("--secrets-file", secretsFile);
-			}
-		}
-
-		const { binPath, disableDelegation } = await resolveCfBin(
+		// Resolve (and if needed, npm-install) cf before writing any secrets file
+		// to disk so package lifecycle scripts never see secrets on disk or in env.
+		const { binPath, disableDelegation, cleanupDir } = await resolveCfBin(
 			options.cwd,
 			options.cfVersion,
 			baseEnv,
+			options.secrets,
 		);
+		cleanupCliDir = cleanupDir;
+
+		if (needsSecretsFile && options.secrets) {
+			secretsFile = writeSecretsFile(tempDir, options.secrets, baseEnv);
+			args.push("--secrets-file", secretsFile);
+		}
 
 		const execEnv = toExecEnv(baseEnv);
 		if (options.apiToken) {
@@ -549,6 +671,9 @@ export async function runCf(options: RunCfOptions): Promise<CfResult> {
 		rmSync(outputFile, { force: true });
 		if (secretsFile) {
 			rmSync(secretsFile, { force: true });
+		}
+		if (cleanupCliDir) {
+			rmSync(cleanupCliDir, { recursive: true, force: true });
 		}
 	}
 }

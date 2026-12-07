@@ -10,17 +10,23 @@ import {
 } from "node:fs";
 import os from "node:os";
 import path from "node:path";
+import * as core from "@actions/core";
+import * as exec from "@actions/exec";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import {
 	assertNoLegacyWranglerOnly,
+	buildNpmInstallEnv,
 	cfCacheDirName,
 	classifyCommand,
 	getFlagValue,
 	getPositionalAfter,
 	hasFlag,
 	isPreviewNotFound,
+	maskSecretValue,
+	packageSpecForVersion,
 	parseSecretsInput,
 	readOutputEntries,
+	resolveCfBin,
 	resolveLocalCfBin,
 	runCf,
 	splitArgs,
@@ -190,7 +196,10 @@ describe("resolveLocalCfBin", () => {
 });
 
 describe("writeSecretsFile", () => {
-	it("writes JSON secrets with 0600 permissions preserving special characters", () => {
+	it("writes JSON secrets with 0600 permissions, masks multiline values, and preserves special characters", () => {
+		const setSecretSpy = vi
+			.spyOn(core, "setSecret")
+			.mockImplementation(() => {});
 		const dir = makeTempDir();
 		const file = writeSecretsFile(dir, ["PEM_KEY", "DOLLAR_VAL"], {
 			PEM_KEY: "line1\nline2",
@@ -204,6 +213,10 @@ describe("writeSecretsFile", () => {
 		if (process.platform !== "win32") {
 			expect(statSync(file).mode & 0o777).toBe(0o600);
 		}
+		expect(setSecretSpy).toHaveBeenCalledWith("line1\nline2");
+		expect(setSecretSpy).toHaveBeenCalledWith("line1");
+		expect(setSecretSpy).toHaveBeenCalledWith("line2");
+		expect(setSecretSpy).toHaveBeenCalledWith("$NOT_EXPANDED");
 	});
 
 	it("throws when required secret environment variables are missing", () => {
@@ -213,6 +226,109 @@ describe("writeSecretsFile", () => {
 				PRESENT: "ok",
 			}),
 		).toThrow(/MISSING_A, MISSING_B/);
+	});
+});
+
+describe("packageSpecForVersion & npm install hardening", () => {
+	it("accepts valid semver versions, ranges, dist-tags, and cf@ specs", () => {
+		expect(packageSpecForVersion("1")).toBe("cf@1");
+		expect(packageSpecForVersion("1.0.0-rc.9")).toBe("cf@1.0.0-rc.9");
+		expect(packageSpecForVersion("^1.2.0")).toBe("cf@^1.2.0");
+		expect(packageSpecForVersion("~1.2.0")).toBe("cf@~1.2.0");
+		expect(packageSpecForVersion("latest")).toBe("cf@latest");
+		expect(packageSpecForVersion("cf@1.2.3")).toBe("cf@1.2.3");
+	});
+
+	it.each([
+		"--registry=https://evil.example",
+		"-g",
+		"https://evil.example/pkg.tgz",
+		"git+https://github.com/evil/cf.git",
+		"file:../local-pkg",
+		"@evil/cf",
+		"evil/repo",
+		"1.0.0 && echo pwn",
+		"cf@",
+		"",
+	])("rejects unsafe or arbitrary cf-version spec: %s", (badSpec) => {
+		expect(() => packageSpecForVersion(badSpec)).toThrow(/Invalid cf-version/);
+	});
+
+	it("scrubs Cloudflare, GitHub, and Worker secrets from npm install env", () => {
+		const npmEnv = buildNpmInstallEnv(
+			{
+				PATH: "/usr/bin",
+				CLOUDFLARE_API_TOKEN: "cf-tok",
+				CLOUDFLARE_ACCOUNT_ID: "acct-1",
+				GITHUB_TOKEN: "gh-tok",
+				"INPUT_API-TOKEN": "cf-tok",
+				"INPUT_GITHUB-TOKEN": "gh-tok",
+				MY_SECRET: "top-secret",
+			},
+			["MY_SECRET"],
+		);
+		expect(npmEnv.PATH).toBe("/usr/bin");
+		expect(npmEnv.CLOUDFLARE_API_TOKEN).toBeUndefined();
+		expect(npmEnv.CLOUDFLARE_ACCOUNT_ID).toBeUndefined();
+		expect(npmEnv.GITHUB_TOKEN).toBeUndefined();
+		expect(npmEnv["INPUT_API-TOKEN"]).toBeUndefined();
+		expect(npmEnv["INPUT_GITHUB-TOKEN"]).toBeUndefined();
+		expect(npmEnv.MY_SECRET).toBeUndefined();
+	});
+
+	it("passes -- separator, scrubbed env, and log group to npm install and uses ephemeral dir without RUNNER_TEMP", async () => {
+		const startGroupSpy = vi
+			.spyOn(core, "startGroup")
+			.mockImplementation(() => {});
+		const endGroupSpy = vi.spyOn(core, "endGroup").mockImplementation(() => {});
+		const execSpy = vi
+			.spyOn(exec, "exec")
+			.mockImplementation(async (_cmd, _args, opts) => {
+				seedFakeCf(opts!.cwd!, "process.exit(0);\n");
+				return 0;
+			});
+
+		const dir = makeTempDir();
+		const resolved = await resolveCfBin(
+			dir,
+			"1.2.3",
+			{
+				PATH: process.env.PATH,
+				CLOUDFLARE_API_TOKEN: "secret-cf",
+				MY_SECRET: "secret-val",
+			},
+			["MY_SECRET"],
+		);
+
+		try {
+			expect(startGroupSpy).toHaveBeenCalledWith("Installing cf@1.2.3");
+			expect(endGroupSpy).toHaveBeenCalledTimes(1);
+			expect(execSpy).toHaveBeenCalledWith(
+				expect.stringMatching(/^npm(\.cmd)?$/),
+				["install", "--no-save", "--no-audit", "--no-fund", "--", "cf@1.2.3"],
+				expect.objectContaining({
+					env: expect.not.objectContaining({
+						CLOUDFLARE_API_TOKEN: expect.anything(),
+						MY_SECRET: expect.anything(),
+					}),
+				}),
+			);
+			expect(resolved.cleanupDir).toBeTruthy();
+			expect(existsSync(resolved.binPath)).toBe(true);
+		} finally {
+			if (resolved.cleanupDir) {
+				rmSync(resolved.cleanupDir, { recursive: true, force: true });
+			}
+		}
+	});
+
+	it("masks empty values as a no-op", () => {
+		const setSecretSpy = vi
+			.spyOn(core, "setSecret")
+			.mockImplementation(() => {});
+		maskSecretValue("");
+		maskSecretValue(undefined);
+		expect(setSecretSpy).not.toHaveBeenCalled();
 	});
 });
 
