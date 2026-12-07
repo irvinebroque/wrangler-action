@@ -485,30 +485,36 @@ export async function run(): Promise<void> {
 			return;
 		}
 
-		if (plan.mode === "preview-delete" && plan.previewName && !plan.isDryRun) {
-			const tasks: Promise<void>[] = [
-				deactivatePreviewDeployments({
-					githubToken: inputs.githubToken || undefined,
-					previewName: plan.previewName,
-					workerName: plan.worker,
-				}),
-				writePreviewDeletedSummary({
-					previewName: plan.previewName,
-					workerName: plan.worker,
-					alreadyDeleted,
-				}),
-			];
-			if (inputs.comment && prNumber) {
-				tasks.push(
-					markPreviewCommentDeleted({
+		if (plan.mode === "preview-delete") {
+			const workerName = result.resolvedWorker || plan.worker;
+			setOutputIfPresent("preview-name", plan.previewName);
+			setOutputIfPresent("worker-name", workerName);
+
+			if (plan.previewName && !plan.isDryRun) {
+				const tasks: Promise<void>[] = [
+					deactivatePreviewDeployments({
 						githubToken: inputs.githubToken || undefined,
-						prNumber,
-						workerName: plan.worker,
 						previewName: plan.previewName,
+						workerName: plan.worker,
 					}),
-				);
+					writePreviewDeletedSummary({
+						previewName: plan.previewName,
+						workerName,
+						alreadyDeleted,
+					}),
+				];
+				if (inputs.comment && prNumber) {
+					tasks.push(
+						markPreviewCommentDeleted({
+							githubToken: inputs.githubToken || undefined,
+							prNumber,
+							workerName: plan.worker,
+							previewName: plan.previewName,
+						}),
+					);
+				}
+				await awaitTasks(tasks);
 			}
-			await awaitTasks(tasks);
 		}
 	} catch (error) {
 		core.setFailed(error instanceof Error ? error.message : String(error));

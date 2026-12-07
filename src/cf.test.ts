@@ -21,16 +21,19 @@ import {
 	buildNpmInstallEnv,
 	cfCacheDirName,
 	classifyCommand,
+	DEFAULT_CF_VERSION,
 	getFlagValue,
 	getPositionalAfter,
 	hasFlag,
 	isPreviewNotFound,
 	maskSecretValue,
+	normalizePreviewDeleteWorkerFlags,
 	packageSpecForVersion,
 	parseSecretsInput,
 	readOutputEntries,
 	resolveCfBin,
 	resolveLocalCfBin,
+	resolveWorkerFromConfig,
 	runCf,
 	splitArgs,
 	supportsSecretsFile,
@@ -140,6 +143,54 @@ describe("command helpers", () => {
 			getPositionalAfter(["previews", "deploy", "--worker", "api"], 2),
 		).toBeUndefined();
 		expect(getFlagValue(["deploy", "--worker=web"], ["--worker"])).toBe("web");
+		// Flags after `--` are positional arguments, not options.
+		expect(
+			hasFlag(["previews", "delete", "--", "--worker"], ["--worker"]),
+		).toBe(false);
+		expect(
+			getFlagValue(
+				["previews", "delete", "--", "--mode", "staging"],
+				["--mode"],
+			),
+		).toBeUndefined();
+	});
+
+	it("normalizes --script-name and --worker-id aliases to --worker for previews delete", () => {
+		expect(
+			normalizePreviewDeleteWorkerFlags([
+				"previews",
+				"delete",
+				"pr-1",
+				"--script-name",
+				"api",
+				"--force",
+			]),
+		).toEqual(["previews", "delete", "pr-1", "--worker", "api", "--force"]);
+		expect(
+			normalizePreviewDeleteWorkerFlags([
+				"previews",
+				"delete",
+				"pr-1",
+				"--worker-id=api",
+			]),
+		).toEqual(["previews", "delete", "pr-1", "--worker=api"]);
+		expect(
+			normalizePreviewDeleteWorkerFlags([
+				"previews",
+				"delete",
+				"pr-1",
+				"--worker",
+				"api",
+			]),
+		).toEqual(["previews", "delete", "pr-1", "--worker", "api"]);
+		expect(
+			normalizePreviewDeleteWorkerFlags([
+				"previews",
+				"delete",
+				"--",
+				"--script-name",
+			]),
+		).toEqual(["previews", "delete", "--", "--script-name"]);
 	});
 });
 
@@ -234,6 +285,7 @@ describe("writeSecretsFile", () => {
 
 describe("packageSpecForVersion & npm install hardening", () => {
 	it("accepts valid semver versions, ranges, dist-tags, and cf@ specs", () => {
+		expect(packageSpecForVersion(DEFAULT_CF_VERSION)).toBe("cf@^1.0.0-rc.9");
 		expect(packageSpecForVersion("1")).toBe("cf@1");
 		expect(packageSpecForVersion("1.0.0-rc.9")).toBe("cf@1.0.0-rc.9");
 		expect(packageSpecForVersion("^1.2.0")).toBe("cf@^1.2.0");
@@ -497,5 +549,234 @@ console.log("deployed ok");
 				env: { ...process.env, MY_SECRET: "val" },
 			}),
 		).rejects.toThrow(/only supported for deploy/);
+	});
+
+	it("resolves --worker from cloudflare.config.ts via cf workers get --dry-run for previews delete", async () => {
+		const dir = makeTempDir();
+		const tempRoot = makeTempDir("cf-runner-temp-");
+		const invocationsFile = path.join(dir, "invocations.ndjson");
+
+		seedFakeCf(
+			dir,
+			`
+import { appendFileSync } from "node:fs";
+const args = process.argv.slice(2);
+appendFileSync(${JSON.stringify(invocationsFile)}, JSON.stringify({
+	args,
+	hasToken: Boolean(process.env.CLOUDFLARE_API_TOKEN),
+	hasGhToken: Boolean(process.env.GITHUB_TOKEN),
+	doNotTrack: process.env.DO_NOT_TRACK ?? null,
+}) + "\\n");
+if (args[0] === "workers" && args[1] === "get" && args.includes("--dry-run")) {
+	const modeIdx = args.indexOf("--mode");
+	const mode = modeIdx >= 0 ? args[modeIdx + 1] : "default";
+	console.log(JSON.stringify({
+		command: "cf workers get",
+		method: "GET",
+		url: "https://api.cloudflare.com/client/v4/accounts/<account-id>/workers/workers/my-worker-" + mode,
+		pathParams: { worker: "my-worker-" + mode },
+		bodyKind: "none",
+	}));
+	process.exit(0);
+}
+if (args[0] === "previews" && args[1] === "delete") {
+	if (!args.includes("--worker")) {
+		console.error("Missing required argument: worker");
+		process.exit(1);
+	}
+	console.log("deleted preview");
+	process.exit(0);
+}
+process.exit(1);
+`,
+		);
+
+		const result = await runCf({
+			args: ["previews", "delete", "pr-42", "--force", "--mode", "staging"],
+			cwd: dir,
+			apiToken: "cf-secret-token",
+			env: {
+				...process.env,
+				RUNNER_TEMP: tempRoot,
+				GITHUB_TOKEN: "gh-secret-token",
+			},
+		});
+
+		expect(result.exitCode).toBe(0);
+		expect(result.resolvedWorker).toBe("my-worker-staging");
+		const calls = readFileSync(invocationsFile, "utf8")
+			.trim()
+			.split("\n")
+			.map(
+				(line) =>
+					JSON.parse(line) as {
+						args: string[];
+						hasToken: boolean;
+						hasGhToken: boolean;
+						doNotTrack: string | null;
+					},
+			);
+		expect(calls).toHaveLength(2);
+		// Dry-run config probe scrubs tokens and forwards --mode.
+		expect(calls[0]).toEqual({
+			args: ["workers", "get", "--dry-run", "--quiet", "--mode", "staging"],
+			hasToken: false,
+			hasGhToken: false,
+			doNotTrack: "1",
+		});
+		// Actual previews delete receives resolved --worker and token.
+		expect(calls[1]).toEqual({
+			args: [
+				"previews",
+				"delete",
+				"pr-42",
+				"--force",
+				"--mode",
+				"staging",
+				"--worker",
+				"my-worker-staging",
+			],
+			hasToken: true,
+			hasGhToken: true,
+			doNotTrack: null,
+		});
+	});
+
+	it("skips config probe and normalizes --script-name to --worker on previews delete", async () => {
+		const dir = makeTempDir();
+		const tempRoot = makeTempDir("cf-runner-temp-");
+		const invocationsFile = path.join(dir, "invocations.ndjson");
+
+		seedFakeCf(
+			dir,
+			`
+import { appendFileSync } from "node:fs";
+const args = process.argv.slice(2);
+appendFileSync(${JSON.stringify(invocationsFile)}, JSON.stringify(args) + "\\n");
+if (!args.includes("--worker")) {
+	console.error("Missing required argument: worker");
+	process.exit(1);
+}
+process.exit(0);
+`,
+		);
+
+		const result = await runCf({
+			args: [
+				"previews",
+				"delete",
+				"pr-42",
+				"--script-name",
+				"explicit-worker",
+				"--force",
+			],
+			cwd: dir,
+			env: { ...process.env, RUNNER_TEMP: tempRoot },
+		});
+
+		expect(result.exitCode).toBe(0);
+		expect(result.resolvedWorker).toBeUndefined();
+		const calls = readFileSync(invocationsFile, "utf8")
+			.trim()
+			.split("\n")
+			.map((line) => JSON.parse(line) as string[]);
+		expect(calls).toEqual([
+			["previews", "delete", "pr-42", "--worker", "explicit-worker", "--force"],
+		]);
+	});
+
+	it("inserts resolved --worker before -- and skips probe on --help", async () => {
+		const dir = makeTempDir();
+		const tempRoot = makeTempDir("cf-runner-temp-");
+		const invocationsFile = path.join(dir, "invocations.ndjson");
+
+		seedFakeCf(
+			dir,
+			`
+import { appendFileSync } from "node:fs";
+const args = process.argv.slice(2);
+appendFileSync(${JSON.stringify(invocationsFile)}, JSON.stringify(args) + "\\n");
+if (args[0] === "workers" && args[1] === "get" && args.includes("--dry-run")) {
+	console.log(JSON.stringify({ pathParams: { worker: "config-worker" } }));
+	process.exit(0);
+}
+process.exit(0);
+`,
+		);
+
+		const res = await runCf({
+			args: ["previews", "delete", "--force", "--", "pr-42"],
+			cwd: dir,
+			env: { ...process.env, RUNNER_TEMP: tempRoot },
+		});
+		expect(res.exitCode).toBe(0);
+		expect(res.resolvedWorker).toBe("config-worker");
+
+		const helpRes = await runCf({
+			args: ["previews", "delete", "--help"],
+			cwd: dir,
+			env: { ...process.env, RUNNER_TEMP: tempRoot },
+		});
+		expect(helpRes.exitCode).toBe(0);
+
+		const calls = readFileSync(invocationsFile, "utf8")
+			.trim()
+			.split("\n")
+			.map((line) => JSON.parse(line) as string[]);
+		expect(calls).toEqual([
+			["workers", "get", "--dry-run", "--quiet"],
+			[
+				"previews",
+				"delete",
+				"--force",
+				"--worker",
+				"config-worker",
+				"--",
+				"pr-42",
+			],
+			["previews", "delete", "--help"],
+		]);
+	});
+
+	it("surfaces config probe errors when previews delete fails with missing worker", async () => {
+		const dir = makeTempDir();
+		const tempRoot = makeTempDir("cf-runner-temp-");
+		const errorSpy = vi.spyOn(core, "error").mockImplementation(() => {});
+
+		seedFakeCf(
+			dir,
+			`
+const args = process.argv.slice(2);
+if (args[0] === "workers" && args[1] === "get") {
+	console.error("Required Worker name missing. Define worker.name in cloudflare.config.ts.");
+	process.exit(1);
+}
+console.error("Missing required argument: worker");
+process.exit(1);
+`,
+		);
+
+		const result = await runCf({
+			args: ["previews", "delete", "--force", "--", "pr-42"],
+			cwd: dir,
+			env: { ...process.env, RUNNER_TEMP: tempRoot },
+		});
+
+		expect(result.exitCode).toBe(1);
+		expect(result.resolvedWorker).toBeUndefined();
+		expect(result.stderr).toContain("Required Worker name missing");
+		expect(errorSpy).toHaveBeenCalledWith(
+			expect.stringContaining("Required Worker name missing"),
+		);
+
+		// Also verify resolveWorkerFromConfig returns an error on malformed stdout.
+		const badBin = seedFakeCf(dir, `console.log("not-json");\n`);
+		const badProbe = await resolveWorkerFromConfig({
+			binPath: badBin,
+			cwd: dir,
+			env: process.env,
+		});
+		expect(badProbe.worker).toBeUndefined();
+		expect(badProbe.error).toContain("did not return a Worker name");
 	});
 });

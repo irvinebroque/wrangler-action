@@ -63,6 +63,24 @@ jobs:
         run: |
           test "$WORKER_NAME" = "cf-action-test-worker"
 
+      - name: Dry-run previews delete without worker input
+        id: dry-run-preview-delete
+        uses: ./
+        with:
+          working-directory: ./src/test/fixtures/worker
+          command: previews delete pr-42 --dry-run
+          github-token: ""
+
+      - name: Verify previews delete dry-run outputs
+        env:
+          WORKER_NAME: ${{ steps.dry-run-preview-delete.outputs.worker-name }}
+          PREVIEW_NAME: ${{ steps.dry-run-preview-delete.outputs.preview-name }}
+          COMMAND_OUTPUT: ${{ steps.dry-run-preview-delete.outputs.command-output }}
+        run: |
+          test "$WORKER_NAME" = "cf-action-test-worker"
+          test "$PREVIEW_NAME" = "pr-42"
+          echo "$COMMAND_OUTPUT" | grep -q "/workers/workers/cf-action-test-worker/previews/pr-42"
+
       - name: Dry-run deploy with explicit cf-version and secrets
         uses: ./
         with:
@@ -140,5 +158,4 @@ jobs:
           working-directory: ./src/test/fixtures/worker
           api-token: ${{ secrets.CLOUDFLARE_API_TOKEN }}
           account-id: ${{ secrets.CLOUDFLARE_ACCOUNT_ID }}
-          worker: cf-action-test-worker
           command: previews delete cf-action-ci-${{ github.event.pull_request.number }} --force

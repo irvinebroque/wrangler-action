@@ -771,4 +771,50 @@ describe("run()", () => {
 		expect(gh.writeVersionSummary).toHaveBeenCalled();
 		expect(gh.createGitHubDeployment).not.toHaveBeenCalled();
 	});
+
+	it("emits resolved worker-name on preview-delete while preserving unscoped deployment cleanup", async () => {
+		(github.context as { eventName: string; payload: unknown }).eventName =
+			"pull_request";
+		(github.context as { eventName: string; payload: unknown }).payload = {
+			action: "closed",
+			pull_request: {
+				number: 42,
+				head: { repo: { full_name: "org/repo" } },
+			},
+			repository: { full_name: "org/repo" },
+		};
+
+		vi.mocked(cf.runCf).mockResolvedValue({
+			exitCode: 0,
+			stdout: "",
+			stderr: "",
+			entries: [],
+			resolvedWorker: "config-worker",
+		});
+
+		await run();
+
+		expect(core.setOutput).toHaveBeenCalledWith("preview-name", "pr-42");
+		expect(core.setOutput).toHaveBeenCalledWith("worker-name", "config-worker");
+		expect(gh.deactivatePreviewDeployments).toHaveBeenCalledWith(
+			expect.objectContaining({
+				previewName: "pr-42",
+				workerName: undefined,
+			}),
+		);
+		expect(gh.markPreviewCommentDeleted).toHaveBeenCalledWith(
+			expect.objectContaining({
+				prNumber: 42,
+				previewName: "pr-42",
+				workerName: undefined,
+			}),
+		);
+		expect(gh.writePreviewDeletedSummary).toHaveBeenCalledWith(
+			expect.objectContaining({
+				previewName: "pr-42",
+				workerName: "config-worker",
+				alreadyDeleted: false,
+			}),
+		);
+	});
 });

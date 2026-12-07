@@ -13,7 +13,7 @@ import path from "node:path";
 import * as core from "@actions/core";
 import * as exec from "@actions/exec";
 
-export const DEFAULT_CF_VERSION = "1";
+export const DEFAULT_CF_VERSION = "^1.0.0-rc.9";
 
 const WRANGLER_CONFIG_FILES = [
 	"wrangler.toml",
@@ -103,6 +103,7 @@ export interface CfResult {
 	stdout: string;
 	stderr: string;
 	entries: CfOutputEntry[];
+	resolvedWorker?: string;
 }
 
 /**
@@ -209,9 +210,15 @@ export function supportsSecretsFile(mode: CommandMode): boolean {
 }
 
 export function hasFlag(args: string[], names: string[]): boolean {
-	return args.some((arg) =>
-		names.some((name) => arg === name || arg.startsWith(`${name}=`)),
-	);
+	for (const arg of args) {
+		if (arg === "--") {
+			break;
+		}
+		if (names.some((name) => arg === name || arg.startsWith(`${name}=`))) {
+			return true;
+		}
+	}
+	return false;
 }
 
 export function getPositionalAfter(
@@ -240,6 +247,9 @@ export function getFlagValue(
 ): string | undefined {
 	for (let i = 0; i < args.length; i++) {
 		const token = args[i];
+		if (token === "--") {
+			break;
+		}
 		for (const name of names) {
 			if (token === name) {
 				return args[i + 1];
@@ -250,6 +260,54 @@ export function getFlagValue(
 		}
 	}
 	return undefined;
+}
+
+/**
+ * Existing `cf` CLI releases only accept `--worker` on `cf previews delete`
+ * (not `--script-name` or `--worker-id`). Normalize aliases so callers using
+ * any Worker flag form work across all `cf` versions.
+ */
+export function normalizePreviewDeleteWorkerFlags(args: string[]): string[] {
+	if (hasFlag(args, ["--worker"])) {
+		return [...args];
+	}
+	const normalized: string[] = [];
+	for (let i = 0; i < args.length; i++) {
+		const token = args[i];
+		if (token === "--") {
+			normalized.push(...args.slice(i));
+			break;
+		}
+		if (token === "--script-name" || token === "--worker-id") {
+			normalized.push("--worker");
+			if (i + 1 < args.length) {
+				normalized.push(args[++i]);
+			}
+			continue;
+		}
+		if (token.startsWith("--script-name=")) {
+			normalized.push(`--worker=${token.slice("--script-name=".length)}`);
+			continue;
+		}
+		if (token.startsWith("--worker-id=")) {
+			normalized.push(`--worker=${token.slice("--worker-id=".length)}`);
+			continue;
+		}
+		normalized.push(token);
+		if (!token.includes("=") && VALUE_FLAGS.has(token) && i + 1 < args.length) {
+			normalized.push(args[++i]);
+		}
+	}
+	return normalized;
+}
+
+function insertArgsBeforeDoubleDash(args: string[], extra: string[]): void {
+	const doubleDashIndex = args.indexOf("--");
+	if (doubleDashIndex >= 0) {
+		args.splice(doubleDashIndex, 0, ...extra);
+	} else {
+		args.push(...extra);
+	}
 }
 
 function findCloudflareConfigUpwards(startDir: string): string | null {
@@ -597,17 +655,93 @@ function toExecEnv(env: NodeJS.ProcessEnv): Record<string, string> {
 	return result;
 }
 
+/**
+ * Resolve `worker.name` from the project's `cloudflare.config.ts` using `cf`'s
+ * own offline dry-run config loader (`cf workers get --dry-run --quiet`), so
+ * `cf previews delete` works without `--worker` even on `cf` versions that
+ * require `--worker` explicitly.
+ */
+export async function resolveWorkerFromConfig(options: {
+	binPath: string;
+	cwd: string;
+	mode?: string;
+	env: NodeJS.ProcessEnv;
+	secretNames?: string[];
+	disableDelegation?: boolean;
+}): Promise<{ worker?: string; error?: string }> {
+	const probeArgs = [
+		options.binPath,
+		"workers",
+		"get",
+		"--dry-run",
+		"--quiet",
+		...(options.mode ? ["--mode", options.mode] : []),
+	];
+	const probeEnv: Record<string, string> = {
+		...buildNpmInstallEnv(options.env, options.secretNames),
+		DO_NOT_TRACK: "1",
+	};
+	if (options.disableDelegation) {
+		probeEnv.CF_DELEGATION = "1";
+	}
+
+	let stdout = "";
+	let stderr = "";
+	const exitCode = await exec.exec(process.execPath, probeArgs, {
+		cwd: options.cwd,
+		env: probeEnv,
+		ignoreReturnCode: true,
+		silent: true,
+		listeners: {
+			stdout: (data) => {
+				stdout += data.toString();
+			},
+			stderr: (data) => {
+				stderr += data.toString();
+			},
+		},
+	});
+
+	if (exitCode !== 0) {
+		return {
+			error:
+				(stderr || stdout).trim() ||
+				`cf workers get --dry-run exited with code ${exitCode}.`,
+		};
+	}
+
+	try {
+		const parsed = JSON.parse(stdout.trim()) as {
+			pathParams?: { worker?: unknown };
+		};
+		const worker = parsed?.pathParams?.worker;
+		if (typeof worker === "string" && worker.length > 0) {
+			return { worker };
+		}
+	} catch {
+		// Fall through to generic error below.
+	}
+
+	return {
+		error: "cf workers get --dry-run did not return a Worker name.",
+	};
+}
+
 export async function runCf(options: RunCfOptions): Promise<CfResult> {
 	const baseEnv = options.env ?? process.env;
-	const args = [...options.args];
+	let args = [...options.args];
 
 	assertNoLegacyWranglerOnly(options.cwd, args);
+
+	const mode = classifyCommand(args);
+	if (mode === "preview-delete") {
+		args = normalizePreviewDeleteWorkerFlags(args);
+	}
 
 	const needsSecretsFile =
 		Boolean(options.secrets && options.secrets.length > 0) &&
 		!hasFlag(args, ["--secrets-file"]);
 	if (options.secrets && options.secrets.length > 0) {
-		const mode = classifyCommand(args);
 		if (!supportsSecretsFile(mode)) {
 			throw new Error(
 				`The "secrets" input is only supported for deploy, previews deploy, and workers versions create commands (got: cf ${args.join(" ")}).`,
@@ -631,9 +765,37 @@ export async function runCf(options: RunCfOptions): Promise<CfResult> {
 		);
 		cleanupCliDir = cleanupDir;
 
+		let resolvedWorker: string | undefined;
+		let workerResolutionError: string | undefined;
+		if (
+			mode === "preview-delete" &&
+			!hasFlag(args, ["--worker", "--help", "-h"])
+		) {
+			const probe = await resolveWorkerFromConfig({
+				binPath,
+				cwd: options.cwd,
+				mode: getFlagValue(args, ["--mode"]),
+				env: baseEnv,
+				secretNames: options.secrets,
+				disableDelegation,
+			});
+			if (probe.worker) {
+				resolvedWorker = probe.worker;
+				insertArgsBeforeDoubleDash(args, ["--worker", probe.worker]);
+				core.info(
+					`Using Worker "${probe.worker}" resolved from cloudflare.config.ts.`,
+				);
+			} else if (probe.error) {
+				workerResolutionError = probe.error;
+				core.debug(
+					`Could not resolve Worker from cloudflare.config.ts: ${probe.error}`,
+				);
+			}
+		}
+
 		if (needsSecretsFile && options.secrets) {
 			secretsFile = writeSecretsFile(tempDir, options.secrets, baseEnv);
-			args.push("--secrets-file", secretsFile);
+			insertArgsBeforeDoubleDash(args, ["--secrets-file", secretsFile]);
 		}
 
 		const execEnv = toExecEnv(baseEnv);
@@ -665,8 +827,17 @@ export async function runCf(options: RunCfOptions): Promise<CfResult> {
 			},
 		});
 
+		if (
+			exitCode !== 0 &&
+			workerResolutionError &&
+			/Missing required argument:\s*worker/i.test(`${stdout}\n${stderr}`)
+		) {
+			core.error(workerResolutionError);
+			stderr = `${stderr}${stderr && !stderr.endsWith("\n") ? "\n" : ""}${workerResolutionError}\n`;
+		}
+
 		const entries = readOutputEntries(outputFile, stdout);
-		return { exitCode, stdout, stderr, entries };
+		return { exitCode, stdout, stderr, entries, resolvedWorker };
 	} finally {
 		rmSync(outputFile, { force: true });
 		if (secretsFile) {

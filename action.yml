@@ -22,7 +22,7 @@ inputs:
     description: "Directory to run cf commands in"
     required: false
   cf-version:
-    description: "Semver version, range, or npm dist-tag of the cf CLI to install and run (for example: '1', '1.0.0', 'latest'). When omitted, uses a locally installed cf or falls back to cf@1."
+    description: "Semver version, range, or npm dist-tag of the cf CLI to install and run (for example: '1', '1.0.0-rc.9', 'latest'). When omitted, uses a locally installed cf or falls back to cf@^1.0.0-rc.9."
     required: false
   worker:
     description: "Worker name passed via --worker (optional; defaults to cloudflare.config.ts)"

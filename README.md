@@ -62,18 +62,18 @@ When `command` is omitted, `cf-action` selects the right `cf` command automatica
 
 ## Inputs
 
-| Input               | Description                                                                                                                                               | Default               |
-| ------------------- | --------------------------------------------------------------------------------------------------------------------------------------------------------- | --------------------- |
-| `api-token`         | Cloudflare API token. Falls back to `CLOUDFLARE_API_TOKEN` in `env`.                                                                                      | —                     |
-| `account-id`        | Cloudflare Account ID. Falls back to `CLOUDFLARE_ACCOUNT_ID` in `env` or `cloudflare.config.ts`.                                                          | —                     |
-| `command`           | Explicit `cf` subcommand and arguments (for example `deploy --dry-run` or `workers versions create`). Overrides automatic lifecycle selection.            | Auto                  |
-| `working-directory` | Directory to run `cf` commands in.                                                                                                                        | Repository root       |
-| `cf-version`        | Semver version, range, or npm dist-tag of `cf` to install and run (for example `1`, `1.0.0`, `latest`). When omitted, uses local `cf` or installs `cf@1`. | Local `cf` or `1`     |
-| `worker`            | Worker name passed via `--worker`. Also scopes GitHub Deployment environments per Worker (`production/<worker>` and `preview/<worker>/<name>`).           | —                     |
-| `preview-name`      | Custom preview name for `previews deploy` / `previews delete`.                                                                                            | `pr-<number>` on PRs  |
-| `secrets`           | Newline-separated list of environment variable names to upload via `cf`'s native `--secrets-file` (automatically skipped on PR-close preview deletion).   | —                     |
-| `github-token`      | GitHub token for PR comments and GitHub Deployments. Set to `""` to disable both.                                                                         | `${{ github.token }}` |
-| `comment`           | Post and update a sticky PR comment with the preview URL (`"true"` or `"false"`).                                                                         | `"true"`              |
+| Input               | Description                                                                                                                                                              | Default                     |
+| ------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------ | --------------------------- |
+| `api-token`         | Cloudflare API token. Falls back to `CLOUDFLARE_API_TOKEN` in `env`.                                                                                                     | —                           |
+| `account-id`        | Cloudflare Account ID. Falls back to `CLOUDFLARE_ACCOUNT_ID` in `env` or `cloudflare.config.ts`.                                                                         | —                           |
+| `command`           | Explicit `cf` subcommand and arguments (for example `deploy --dry-run` or `workers versions create`). Overrides automatic lifecycle selection.                           | Auto                        |
+| `working-directory` | Directory to run `cf` commands in.                                                                                                                                       | Repository root             |
+| `cf-version`        | Semver version, range, or npm dist-tag of `cf` to install and run (for example `1`, `1.0.0-rc.9`, `latest`). When omitted, uses local `cf` or installs `cf@^1.0.0-rc.9`. | Local `cf` or `^1.0.0-rc.9` |
+| `worker`            | Worker name passed via `--worker`. Also scopes GitHub Deployment environments per Worker (`production/<worker>` and `preview/<worker>/<name>`).                          | —                           |
+| `preview-name`      | Custom preview name for `previews deploy` / `previews delete`.                                                                                                           | `pr-<number>` on PRs        |
+| `secrets`           | Newline-separated list of environment variable names to upload via `cf`'s native `--secrets-file` (automatically skipped on PR-close preview deletion).                  | —                           |
+| `github-token`      | GitHub token for PR comments and GitHub Deployments. Set to `""` to disable both.                                                                                        | `${{ github.token }}`       |
+| `comment`           | Post and update a sticky PR comment with the preview URL (`"true"` or `"false"`).                                                                                        | `"true"`                    |
 
 ## Outputs
 
