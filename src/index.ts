@@ -10,6 +10,7 @@ import {
 	parseSecretsInput,
 	runCf,
 	splitArgs,
+	supportsSecretsFile,
 	supportsWorkerFlag,
 	type CfOutputEntry,
 	type CommandMode,
@@ -44,7 +45,7 @@ export interface ActionInputs {
 }
 
 export type ExecutionPlan =
-	| { skip: true; reason: string }
+	| { skip: true; reason: string; severity?: "notice" | "warning" }
 	| {
 			skip: false;
 			mode: CommandMode;
@@ -90,10 +91,13 @@ export function resolveExecutionPlan(
 	const isPr =
 		ctx.eventName === "pull_request" || ctx.eventName === "pull_request_target";
 	const prNumber = ctx.payload.pull_request?.number;
-	const headRepo = ctx.payload.pull_request?.head?.repo?.full_name;
+	const headRepoObj = ctx.payload.pull_request?.head?.repo;
+	const headRepo = headRepoObj?.full_name;
 	const baseRepo = ctx.payload.repository?.full_name;
+	const isDeletedForkPr = isPr && headRepoObj === null;
 	const isForkPr =
-		isPr && Boolean(headRepo) && Boolean(baseRepo) && headRepo !== baseRepo;
+		isDeletedForkPr ||
+		(isPr && Boolean(headRepo) && Boolean(baseRepo) && headRepo !== baseRepo);
 	const effectiveToken = inputs.apiToken || env.CLOUDFLARE_API_TOKEN || "";
 
 	if (inputs.command) {
@@ -148,9 +152,23 @@ export function resolveExecutionPlan(
 		};
 	}
 
+	if (
+		ctx.eventName === "pull_request_target" &&
+		isForkPr &&
+		ctx.payload.action !== "closed"
+	) {
+		return {
+			skip: true,
+			severity: "warning",
+			reason:
+				"Skipping automatic Cloudflare deployment on fork pull_request_target event to prevent executing untrusted code with repository secrets. Use `pull_request` for previews, or pass an explicit `command` only when running trusted base-branch code.",
+		};
+	}
+
 	if (isForkPr && !effectiveToken) {
 		return {
 			skip: true,
+			severity: "notice",
 			reason:
 				"Skipping Cloudflare deployment on fork pull request because no Cloudflare API token is available.",
 		};
@@ -237,7 +255,11 @@ export async function run(): Promise<void> {
 		const plan = resolveExecutionPlan(inputs, github.context, process.env);
 
 		if (plan.skip) {
-			core.notice(plan.reason);
+			if (plan.severity === "warning") {
+				core.warning(plan.reason);
+			} else {
+				core.notice(plan.reason);
+			}
 			return;
 		}
 
@@ -245,13 +267,18 @@ export async function run(): Promise<void> {
 			? path.resolve(inputs.workingDirectory)
 			: process.cwd();
 
+		const secrets =
+			!inputs.command && !supportsSecretsFile(plan.mode)
+				? undefined
+				: inputs.secrets;
+
 		const result = await runCf({
 			args: plan.args,
 			cwd,
 			apiToken: inputs.apiToken || undefined,
 			accountId: inputs.accountId || undefined,
 			cfVersion: inputs.cfVersion || undefined,
-			secrets: inputs.secrets,
+			secrets,
 		});
 
 		core.setOutput("command-output", result.stdout);

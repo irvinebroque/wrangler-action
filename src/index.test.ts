@@ -147,6 +147,71 @@ describe("resolveExecutionPlan", () => {
 		expect(plan.skip).toBe(true);
 	});
 
+	it("treats deleted fork PRs (head.repo === null) as fork PRs when no token is present", () => {
+		const plan = resolveExecutionPlan(
+			baseInputs({ apiToken: "" }),
+			{
+				eventName: "pull_request",
+				payload: {
+					action: "closed",
+					pull_request: {
+						number: 9,
+						head: { repo: null },
+					},
+					repository: { full_name: "org/repo" },
+				},
+			},
+			{},
+		);
+		expect(plan.skip).toBe(true);
+	});
+
+	it("skips automatic deployment on fork pull_request_target events with a warning", () => {
+		const plan = resolveExecutionPlan(
+			baseInputs({ apiToken: "cf-token" }),
+			{
+				eventName: "pull_request_target",
+				payload: {
+					action: "opened",
+					pull_request: {
+						number: 9,
+						head: { repo: { full_name: "contributor/repo" } },
+					},
+					repository: { full_name: "org/repo" },
+				},
+			},
+			{},
+		);
+		expect(plan).toEqual({
+			skip: true,
+			severity: "warning",
+			reason: expect.stringContaining("pull_request_target"),
+		});
+	});
+
+	it("allows automatic preview-delete on pull_request_target closed events", () => {
+		const plan = resolveExecutionPlan(
+			baseInputs({ apiToken: "cf-token" }),
+			{
+				eventName: "pull_request_target",
+				payload: {
+					action: "closed",
+					pull_request: {
+						number: 9,
+						head: { repo: { full_name: "contributor/repo" } },
+					},
+					repository: { full_name: "org/repo" },
+				},
+			},
+			{},
+		);
+		expect(plan).toMatchObject({
+			skip: false,
+			mode: "preview-delete",
+			args: ["previews", "delete", "pr-9", "--force"],
+		});
+	});
+
 	it("runs explicit commands even on fork PRs without a token (for dry-run)", () => {
 		const plan = resolveExecutionPlan(
 			baseInputs({ apiToken: "", command: "deploy --dry-run" }),
@@ -454,6 +519,80 @@ describe("run()", () => {
 		expect(cf.runCf).not.toHaveBeenCalled();
 		expect(core.notice).toHaveBeenCalledWith(
 			expect.stringContaining("fork pull request"),
+		);
+		expect(core.setFailed).not.toHaveBeenCalled();
+	});
+
+	it("ignores secrets input during automatic PR-close preview deletion", async () => {
+		inputs.secrets = "DATABASE_URL\nAPI_KEY";
+		(github.context as { eventName: string; payload: unknown }).eventName =
+			"pull_request";
+		(github.context as { eventName: string; payload: unknown }).payload = {
+			action: "closed",
+			pull_request: {
+				number: 42,
+				head: { repo: { full_name: "org/repo" } },
+			},
+			repository: { full_name: "org/repo" },
+		};
+
+		vi.mocked(cf.runCf).mockResolvedValue({
+			exitCode: 0,
+			stdout: "",
+			stderr: "",
+			entries: [],
+		});
+
+		await run();
+
+		expect(core.setFailed).not.toHaveBeenCalled();
+		expect(cf.runCf).toHaveBeenCalledWith(
+			expect.objectContaining({
+				args: ["previews", "delete", "pr-42", "--force"],
+				secrets: undefined,
+			}),
+		);
+	});
+
+	it("passes secrets through when explicit command is given so unsupported commands still fail", async () => {
+		inputs.command = "previews delete pr-42 --force";
+		inputs.secrets = "DATABASE_URL";
+
+		vi.mocked(cf.runCf).mockRejectedValue(
+			new Error(
+				'The "secrets" input is only supported for deploy, previews deploy, and workers versions create commands',
+			),
+		);
+
+		await run();
+
+		expect(cf.runCf).toHaveBeenCalledWith(
+			expect.objectContaining({
+				secrets: ["DATABASE_URL"],
+			}),
+		);
+		expect(core.setFailed).toHaveBeenCalledWith(
+			expect.stringContaining("only supported for deploy"),
+		);
+	});
+
+	it("emits a warning and skips fork pull_request_target open events", async () => {
+		(github.context as { eventName: string; payload: unknown }).eventName =
+			"pull_request_target";
+		(github.context as { eventName: string; payload: unknown }).payload = {
+			action: "opened",
+			pull_request: {
+				number: 7,
+				head: { repo: { full_name: "contributor/repo" } },
+			},
+			repository: { full_name: "org/repo" },
+		};
+
+		await run();
+
+		expect(cf.runCf).not.toHaveBeenCalled();
+		expect(core.warning).toHaveBeenCalledWith(
+			expect.stringContaining("pull_request_target"),
 		);
 		expect(core.setFailed).not.toHaveBeenCalled();
 	});
