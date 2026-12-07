@@ -17,15 +17,24 @@ on:
 
 permissions:
   contents: read
-  deployments: write
-  pull-requests: write
+
+concurrency:
+  group: deploy-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' && github.event.action != 'closed' }}
 
 jobs:
   deploy:
     runs-on: ubuntu-latest
+    timeout-minutes: 15
+    permissions:
+      contents: read
+      deployments: write
+      pull-requests: write
     steps:
-      - uses: actions/checkout@v5
-      - uses: actions/setup-node@v5
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@v7
         with:
           node-version: "24"
       - run: npm ci
@@ -45,24 +54,26 @@ When `command` is omitted, `cf-action` selects the right `cf` command automatica
 | `pull_request` (`opened`, `synchronize`, `reopened`) | `cf previews deploy --preview-name pr-<number>` | `preview/pr-<number>` GitHub Deployment + Sticky PR Comment + Job Summary        |
 | `pull_request` (`closed`)                            | `cf previews delete pr-<number> --force`        | Deactivates `preview/pr-<number>` deployments + Updates PR Comment + Job Summary |
 
-> **Fork pull requests:** When a pull request from a fork runs without a `CLOUDFLARE_API_TOKEN`, `cf-action` emits a notice and exits cleanly rather than failing the check.
+> **Fork pull requests & security:** When a pull request from a fork runs without a `CLOUDFLARE_API_TOKEN`, `cf-action` emits a notice and exits cleanly rather than failing the check. Never combine `pull_request_target` with checking out untrusted fork code—doing so exposes repository secrets and write tokens to PR code; `cf-action` automatically refuses automatic deploys on fork `pull_request_target` events.
+>
+> **PRs closed with merge conflicts:** GitHub Actions does not trigger `pull_request` workflows for pull requests that have merge conflicts, so previews on conflicted PRs closed without merging must be removed manually (`cf previews delete pr-<number>`) or via a scheduled cleanup job.
 >
 > **Permissions:** `deployments: write` enables GitHub Deployments and `pull-requests: write` enables sticky PR comments. If either permission is omitted, `cf-action` logs a message and continues without failing your deploy.
 
 ## Inputs
 
-| Input               | Description                                                                                                                                    | Default               |
-| ------------------- | ---------------------------------------------------------------------------------------------------------------------------------------------- | --------------------- |
-| `api-token`         | Cloudflare API token. Falls back to `CLOUDFLARE_API_TOKEN` in `env`.                                                                           | —                     |
-| `account-id`        | Cloudflare Account ID. Falls back to `CLOUDFLARE_ACCOUNT_ID` in `env` or `cloudflare.config.ts`.                                               | —                     |
-| `command`           | Explicit `cf` subcommand and arguments (for example `deploy --dry-run` or `workers versions create`). Overrides automatic lifecycle selection. | Auto                  |
-| `working-directory` | Directory to run `cf` commands in.                                                                                                             | Repository root       |
-| `cf-version`        | Version or package spec of `cf` to install and run (for example `1`, `1.0.0`). When omitted, uses locally installed `cf` or installs `cf@1`.   | Local `cf` or `1`     |
-| `worker`            | Worker name passed via `--worker`. Defaults to `cloudflare.config.ts`.                                                                         | —                     |
-| `preview-name`      | Custom preview name for `previews deploy` / `previews delete`.                                                                                 | `pr-<number>` on PRs  |
-| `secrets`           | Newline-separated list of environment variable names to upload via `cf`'s native `--secrets-file`.                                             | —                     |
-| `github-token`      | GitHub token for PR comments and GitHub Deployments. Set to `""` to disable both.                                                              | `${{ github.token }}` |
-| `comment`           | Post and update a sticky PR comment with the preview URL (`"true"` or `"false"`).                                                              | `"true"`              |
+| Input               | Description                                                                                                                                               | Default               |
+| ------------------- | --------------------------------------------------------------------------------------------------------------------------------------------------------- | --------------------- |
+| `api-token`         | Cloudflare API token. Falls back to `CLOUDFLARE_API_TOKEN` in `env`.                                                                                      | —                     |
+| `account-id`        | Cloudflare Account ID. Falls back to `CLOUDFLARE_ACCOUNT_ID` in `env` or `cloudflare.config.ts`.                                                          | —                     |
+| `command`           | Explicit `cf` subcommand and arguments (for example `deploy --dry-run` or `workers versions create`). Overrides automatic lifecycle selection.            | Auto                  |
+| `working-directory` | Directory to run `cf` commands in.                                                                                                                        | Repository root       |
+| `cf-version`        | Semver version, range, or npm dist-tag of `cf` to install and run (for example `1`, `1.0.0`, `latest`). When omitted, uses local `cf` or installs `cf@1`. | Local `cf` or `1`     |
+| `worker`            | Worker name passed via `--worker`. Also scopes GitHub Deployment environments per Worker (`production/<worker>` and `preview/<worker>/<name>`).           | —                     |
+| `preview-name`      | Custom preview name for `previews deploy` / `previews delete`.                                                                                            | `pr-<number>` on PRs  |
+| `secrets`           | Newline-separated list of environment variable names to upload via `cf`'s native `--secrets-file` (automatically skipped on PR-close preview deletion).   | —                     |
+| `github-token`      | GitHub token for PR comments and GitHub Deployments. Set to `""` to disable both.                                                                         | `${{ github.token }}` |
+| `comment`           | Post and update a sticky PR comment with the preview URL (`"true"` or `"false"`).                                                                         | `"true"`              |
 
 ## Outputs
 
@@ -100,7 +111,7 @@ List secret names in `secrets` and pass their values in the step's `env:` block.
 
 ### Monorepo / Multi-Worker Repositories
 
-Use `working-directory` and (optionally) `worker`. Sticky PR comments are scoped per Worker so multiple Workers in the same PR each maintain their own comment.
+Use `working-directory` and `worker`. Passing `worker` scopes both sticky PR comments and GitHub Deployment environments (`production/<worker>` and `preview/<worker>/<name>`) per Worker so multiple Workers in the same PR do not overwrite or deactivate each other.
 
 ```yaml
 - uses: cloudflare/cf-action@v1
