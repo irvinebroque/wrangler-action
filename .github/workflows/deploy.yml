@@ -12,11 +12,46 @@ permissions:
   contents: read
 
 jobs:
-  test:
+  lint-workflows:
     runs-on: ubuntu-latest
+    timeout-minutes: 10
+    concurrency:
+      group: ci-lint-workflows-${{ github.ref }}
+      cancel-in-progress: ${{ github.ref != 'refs/heads/main' }}
+    steps:
+      - name: Checkout Repo
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Run actionlint
+        shell: bash
+        run: |
+          set -euo pipefail
+          ACTIONLINT_VERSION="1.7.12"
+          ACTIONLINT_SHA256="8aca8db96f1b94770f1b0d72b6dddcb1ebb8123cb3712530b08cc387b349a3d8"
+          ARCHIVE="actionlint_${ACTIONLINT_VERSION}_linux_amd64.tar.gz"
+          curl -fsSL "https://github.com/rhysd/actionlint/releases/download/v${ACTIONLINT_VERSION}/${ARCHIVE}" -o "${RUNNER_TEMP}/${ARCHIVE}"
+          echo "${ACTIONLINT_SHA256}  ${RUNNER_TEMP}/${ARCHIVE}" | sha256sum -c -
+          tar -xzf "${RUNNER_TEMP}/${ARCHIVE}" -C "${RUNNER_TEMP}" actionlint
+          "${RUNNER_TEMP}/actionlint" -ignore 'file "dist/index\.mjs" does not exist'
+
+      - name: Run zizmor
+        uses: zizmorcore/zizmor-action@1b4550e929643b8b26a62303c6bd64814271a4f1 # v0.9.2
+        with:
+          advanced-security: false
+          annotations: true
+          strict-collection: true
+
+  test:
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, macos-latest, windows-latest]
+    runs-on: ${{ matrix.os }}
     timeout-minutes: 15
     concurrency:
-      group: ci-test-${{ github.ref }}
+      group: ci-test-${{ matrix.os }}-${{ github.ref }}
       cancel-in-progress: ${{ github.ref != 'refs/heads/main' }}
     steps:
       - name: Checkout Repo
@@ -29,6 +64,9 @@ jobs:
         with:
           node-version: "24"
           cache: "npm"
+          cache-dependency-path: |
+            package-lock.json
+            src/test/fixtures/worker/package-lock.json
 
       - name: Install dependencies
         run: npm ci
@@ -51,13 +89,15 @@ jobs:
 
       - name: Dry-run deploy with local cf
         id: dry-run-local
-        uses: ./
+        # dist/index.mjs is gitignored and built in-workspace above, so $/ cannot be used here.
+        uses: ./ # zizmor: ignore[self-repository]
         with:
           working-directory: ./src/test/fixtures/worker
           command: deploy --dry-run
           github-token: ""
 
       - name: Verify dry-run outputs
+        shell: bash
         env:
           WORKER_NAME: ${{ steps.dry-run-local.outputs.worker-name }}
         run: |
@@ -65,13 +105,14 @@ jobs:
 
       - name: Dry-run previews delete without worker input
         id: dry-run-preview-delete
-        uses: ./
+        uses: ./ # zizmor: ignore[self-repository]
         with:
           working-directory: ./src/test/fixtures/worker
           command: previews delete pr-42 --dry-run
           github-token: ""
 
       - name: Verify previews delete dry-run outputs
+        shell: bash
         env:
           WORKER_NAME: ${{ steps.dry-run-preview-delete.outputs.worker-name }}
           PREVIEW_NAME: ${{ steps.dry-run-preview-delete.outputs.preview-name }}
@@ -82,7 +123,7 @@ jobs:
           echo "$COMMAND_OUTPUT" | grep -q "/workers/workers/cf-action-test-worker/previews/pr-42"
 
       - name: Dry-run deploy with explicit cf-version and secrets
-        uses: ./
+        uses: ./ # zizmor: ignore[self-repository]
         with:
           working-directory: ./src/test/fixtures/worker
           cf-version: 1.0.0-rc.9
@@ -96,7 +137,7 @@ jobs:
           SECRET2: dry-run-secret-2
 
   preview-e2e:
-    needs: test
+    needs: [test, lint-workflows]
     if: github.event_name == 'pull_request' && vars.WORKERS_PREVIEWS_LIVE == 'true' && github.event.pull_request.head.repo.full_name == github.repository
     runs-on: ubuntu-latest
     timeout-minutes: 15
@@ -118,6 +159,9 @@ jobs:
         with:
           node-version: "24"
           cache: "npm"
+          cache-dependency-path: |
+            package-lock.json
+            src/test/fixtures/worker/package-lock.json
 
       - name: Install dependencies
         run: npm ci
@@ -131,7 +175,7 @@ jobs:
 
       - name: Deploy Workers Preview
         id: preview
-        uses: ./
+        uses: ./ # zizmor: ignore[self-repository]
         with:
           working-directory: ./src/test/fixtures/worker
           api-token: ${{ secrets.CLOUDFLARE_API_TOKEN }}
@@ -152,8 +196,8 @@ jobs:
           node .github/workflows/previewHealthCheck.ts "$PREVIEW_URL" /secret-health-check
 
       - name: Clean Up Workers Preview
-        if: always() && steps.preview.outcome == 'success'
-        uses: ./
+        if: always() && (steps.preview.outcome == 'success' || steps.preview.outcome == 'failure')
+        uses: ./ # zizmor: ignore[self-repository]
         with:
           working-directory: ./src/test/fixtures/worker
           api-token: ${{ secrets.CLOUDFLARE_API_TOKEN }}

@@ -37,6 +37,7 @@ jobs:
       - uses: actions/setup-node@v7
         with:
           node-version: "24"
+          cache: "npm"
       - run: npm ci
       - uses: cloudflare/cf-action@v1
         with:
@@ -58,7 +59,9 @@ When `command` is omitted, `cf-action` selects the right `cf` command automatica
 >
 > **PRs closed with merge conflicts:** GitHub Actions does not trigger `pull_request` workflows for pull requests that have merge conflicts, so previews on conflicted PRs closed without merging must be removed manually (`cf previews delete pr-<number>`) or via a scheduled cleanup job.
 >
-> **Permissions:** `deployments: write` enables GitHub Deployments and `pull-requests: write` enables sticky PR comments. If either permission is omitted, `cf-action` logs a message and continues without failing your deploy.
+> **Tokens & permissions:** Scope your Cloudflare API token to the minimum required permissions (typically **Account → Workers Scripts: Edit**). On the GitHub side, `deployments: write` enables GitHub Deployments and `pull-requests: write` enables sticky PR comments (if omitted, `cf-action` logs a message and continues without failing your deploy). `github-token` expects `${{ github.token }}` or a GitHub App installation token (bot identity) so sticky PR comments are updated in place.
+>
+> **Pinning versions:** For stricter supply-chain security, pin `cloudflare/cf-action` to an immutable release tag (for example `@v1.0.0`), a full commit SHA, or a GitHub Actions workflow dependency lockfile (`.github/workflows/actions.lock`).
 
 ## Inputs
 

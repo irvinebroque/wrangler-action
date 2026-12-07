@@ -2,13 +2,13 @@ name: Semgrep OSS scan
 on:
   pull_request: {}
   push:
-    branches: [main, master]
+    branches: [main]
   workflow_dispatch: {}
   schedule:
-    - cron: "0 0 20 * *"
+    - cron: "17 3 20 * *"
 concurrency:
-  group: semgrep-${{ github.event_name }}-${{ github.head_ref || github.run_id }}
-  cancel-in-progress: true
+  group: semgrep-${{ github.event_name }}-${{ github.ref }}
+  cancel-in-progress: ${{ github.ref != 'refs/heads/main' }}
 permissions:
   contents: read
 jobs:
@@ -21,12 +21,15 @@ jobs:
         with:
           fetch-depth: 1
           persist-credentials: false
+      - name: Detect Python version
+        id: python-version
+        run: echo "version=$(python3 -c 'import sys; print(f"{sys.version_info.major}.{sys.version_info.minor}")')" >> "$GITHUB_OUTPUT"
       - id: cache-semgrep
         uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
           path: ~/.local
-          key: semgrep-1.160.0-${{ runner.os }}
+          key: semgrep-1.160.0-${{ runner.os }}-${{ runner.arch }}-py${{ steps.python-version.outputs.version }}
       - if: steps.cache-semgrep.outputs.cache-hit != 'true'
         run: pip install --user semgrep==1.160.0
       - run: echo "$HOME/.local/bin" >> "$GITHUB_PATH"
-      - run: semgrep scan --config=auto
+      - run: semgrep scan --config=auto --metrics=off

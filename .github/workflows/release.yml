@@ -7,16 +7,17 @@ on:
 
 permissions: {}
 
-concurrency: ${{ github.workflow }}-${{ github.ref }}
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: false
 
 jobs:
   release:
-    if: ${{ github.repository_owner == 'cloudflare' }}
+    if: ${{ github.repository == 'cloudflare/cf-action' }}
     name: Release
     runs-on: ubuntu-latest
     timeout-minutes: 15
     permissions:
-      id-token: write
       contents: write
       pull-requests: write
       issues: read
@@ -26,6 +27,7 @@ jobs:
         with:
           fetch-depth: 0
           fetch-tags: true
+          persist-credentials: false
 
       - name: Setup Node.js
         uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
@@ -36,14 +38,20 @@ jobs:
       - name: Install modules
         run: npm ci
 
-      - name: Create Version PR
+      - name: Create Version PR or Publish Immutable Release
         id: changesets
         uses: changesets/action@a45c4d594aa4e2c509dc14a9f2b3b67ba3780d0d # v1.9.0
         with:
           # Changesets owns the final immutable GitHub release. The custom publish
-          # script replaces build-and-tag-action by compiling and verifying the
-          # version and floating tags before Changesets publishes the release.
+          # script compiles, smoke-tests, and creates the local version tag before
+          # Changesets pushes the tag and publishes the release.
           createGithubReleases: true
           publish: npm run release
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Update Floating Major Tag
+        if: steps.changesets.outputs.published == 'true'
+        run: ./scripts/update-major-tag.sh
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}

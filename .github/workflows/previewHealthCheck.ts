@@ -9,10 +9,13 @@ if (!rawUrl) {
 
 const targetUrl = new URL(pathSuffix, rawUrl).toString();
 const maxAttempts = 5;
+const requestTimeoutMs = 10_000;
 
 for (let attempt = 1; attempt <= maxAttempts; attempt++) {
 	try {
-		const response = await fetch(targetUrl);
+		const response = await fetch(targetUrl, {
+			signal: AbortSignal.timeout(requestTimeoutMs),
+		});
 		if (response.ok) {
 			console.log(
 				`Workers Preview is healthy at ${targetUrl}. HTTP status: ${response.status}`,
