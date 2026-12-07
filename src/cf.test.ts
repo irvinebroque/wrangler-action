@@ -13,6 +13,9 @@ import path from "node:path";
 import * as core from "@actions/core";
 import * as exec from "@actions/exec";
 import { afterEach, describe, expect, it, vi } from "vitest";
+
+vi.mock("@actions/core", { spy: true });
+vi.mock("@actions/exec", { spy: true });
 import {
 	assertNoLegacyWranglerOnly,
 	buildNpmInstallEnv,
