@@ -1,72 +1,63 @@
-name: "Deploy to Cloudflare Workers with Wrangler"
+name: "Deploy to Cloudflare with cf"
 branding:
   icon: "upload-cloud"
   color: "orange"
-description: "Deploy your Cloudflare projects from GitHub using Wrangler"
+description: "Deploy Cloudflare Workers and Worker Previews from GitHub using the cf CLI"
 runs:
   # Possible values: https://github.com/actions/runner/blob/main/src/Runner.Common/Util/NodeUtil.cs#L9
   using: "node24"
   main: "dist/index.mjs"
 inputs:
-  apiToken:
-    description: "Your Cloudflare API Token"
+  api-token:
+    description: "Cloudflare API token (defaults to CLOUDFLARE_API_TOKEN env var)"
     required: false
-  accountId:
-    description: "Your Cloudflare Account ID"
-    required: false
-  quiet:
-    description: "Supresses output from Wrangler commands, defaults to `false`"
-    required: false
-    default: "false"
-  environment:
-    description: "The environment you'd like to deploy your Workers project to - must be defined in wrangler.toml"
-  workingDirectory:
-    description: "The relative path which Wrangler commands should be run from"
-    required: false
-  wranglerVersion:
-    description: "The version of Wrangler you'd like to use to deploy your Workers project"
-    required: false
-  secrets:
-    description: "A string of environment variable names, separated by newlines. These will be bound to your Worker as Secrets and must match the names of environment variables declared in `env` of this workflow."
-    required: false
-  preCommands:
-    description: "Commands to execute before deploying the Workers project"
-    required: false
-  postCommands:
-    description: "Commands to execute after deploying the Workers project"
+  account-id:
+    description: "Cloudflare Account ID (defaults to CLOUDFLARE_ACCOUNT_ID env var or cloudflare.config.ts)"
     required: false
   command:
-    description: 'The Wrangler command (along with any arguments) you wish to run. Multiple Wrangler commands can be run by separating each command with a newline. Defaults to `"deploy"`. The `preview` command requires Wrangler >= 4.136.3.'
+    description: 'Explicit cf subcommand and arguments to run (for example: "deploy --dry-run" or "workers versions create"). When omitted, automatically runs `deploy` on push, `previews deploy` on pull requests, and `previews delete --force` when a pull request closes.'
     required: false
-  vars:
-    description: "A string of environment variable names, separated by newlines. These will be bound to your Worker using the values of matching environment variables declared in `env` of this workflow."
+  working-directory:
+    description: "Directory to run cf commands in"
     required: false
-  packageManager:
-    description: "The package manager you'd like to use to install and run wrangler. If not specified, the preferred package manager will be inferred based on the presence of a lockfile or fallback to using npm if no lockfile is found. Valid values are `npm` | `pnpm` | `yarn` | `bun`."
+  cf-version:
+    description: "Version or package spec of the cf CLI to install and run (for example: '1', '1.0.0'). When omitted, uses a locally installed cf or falls back to cf@1."
     required: false
-  gitHubToken:
-    description: "GitHub Token"
+  worker:
+    description: "Worker name passed via --worker (optional; defaults to cloudflare.config.ts)"
     required: false
-outputs:
-  command-output:
-    description: "The output of the Wrangler command (comes from stdout)"
-  command-stderr:
-    description: "The error output of the Wrangler command (comes from stderr)"
-  deployment-url:
-    description: "If the command was a Workers, Workers Preview, or Pages deployment, this will be the URL of the deployment"
-  pages-deployment-alias-url:
-    description: "If the command was a Pages deployment, this will be the URL of the deployment alias (if it exists) - needs wrangler >= 3.78.0"
-  pages-deployment-id:
-    description: "If the command was a Pages deployment, this will be the ID of the deployment - needs wrangler >= 3.81.0"
-  pages-environment:
-    description: "If the command was a Pages deployment, this will be the environment of the deployment - needs wrangler >= 3.81.0"
-  preview-url:
-    description: "If the command was a Workers Preview deployment, this will be the stable Preview URL - needs Wrangler >= 4.136.3"
-  preview-deployment-url:
-    description: "If the command was a Workers Preview deployment, this will be the immutable deployment URL - needs Wrangler >= 4.136.3"
   preview-name:
-    description: "If the command was a Workers Preview deployment, this will be the Preview name - needs Wrangler >= 4.136.3"
+    description: "Preview name for pull request previews (defaults to pr-<number> on pull_request events, or the current CI/Git branch)"
+    required: false
+  secrets:
+    description: "Newline-separated list of environment variable names to upload as Worker secrets via --secrets-file"
+    required: false
+  github-token:
+    description: "GitHub token used for PR comments and GitHub Deployments"
+    required: false
+    default: ${{ github.token }}
+  comment:
+    description: "Post and update a sticky PR comment with the preview URL on pull requests"
+    required: false
+    default: "true"
+outputs:
+  deployment-url:
+    description: "Primary URL of the deployment (production URL or stable preview URL)"
+  preview-url:
+    description: "Stable Preview URL (for Worker Preview deployments)"
+  preview-deployment-url:
+    description: "Immutable Preview deployment URL (for Worker Preview deployments)"
+  preview-name:
+    description: "Preview name (for Worker Preview deployments)"
   preview-id:
-    description: "If the command was a Workers Preview deployment, this will be the Preview resource ID - needs Wrangler >= 4.136.3"
+    description: "Preview resource ID (for Worker Preview deployments)"
   preview-deployment-id:
-    description: "If the command was a Workers Preview deployment, this will be the Preview deployment ID - needs Wrangler >= 4.136.3"
+    description: "Preview deployment ID (for Worker Preview deployments)"
+  worker-name:
+    description: "Name of the deployed Worker"
+  version-id:
+    description: "Uploaded or deployed Worker version ID"
+  command-output:
+    description: "Standard output from the cf command"
+  command-stderr:
+    description: "Standard error from the cf command"

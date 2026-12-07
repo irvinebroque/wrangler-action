@@ -1,0 +1,488 @@
+import * as core from "@actions/core";
+import * as github from "@actions/github";
+import { beforeEach, describe, expect, it, vi } from "vitest";
+import * as cf from "./cf";
+import * as gh from "./github";
+import { resolveExecutionPlan, run, type ActionInputs } from "./index";
+
+vi.mock("@actions/core", () => ({
+	getInput: vi.fn(),
+	setOutput: vi.fn(),
+	setFailed: vi.fn(),
+	notice: vi.fn(),
+	info: vi.fn(),
+	warning: vi.fn(),
+}));
+
+vi.mock("@actions/github", () => ({
+	context: {
+		eventName: "push",
+		payload: {},
+	},
+}));
+
+vi.mock("./cf", async (importOriginal) => {
+	const actual = await importOriginal<typeof import("./cf")>();
+	return {
+		...actual,
+		runCf: vi.fn(),
+	};
+});
+
+vi.mock("./github", async (importOriginal) => {
+	const actual = await importOriginal<typeof import("./github")>();
+	return {
+		...actual,
+		createGitHubDeployment: vi.fn(),
+		deactivatePreviewDeployments: vi.fn(),
+		upsertPreviewComment: vi.fn(),
+		markPreviewCommentDeleted: vi.fn(),
+		writePreviewSummary: vi.fn(),
+		writeDeploySummary: vi.fn(),
+		writeVersionSummary: vi.fn(),
+		writePreviewDeletedSummary: vi.fn(),
+	};
+});
+
+function baseInputs(overrides: Partial<ActionInputs> = {}): ActionInputs {
+	return {
+		apiToken: "cf-token",
+		accountId: "acct-1",
+		command: "",
+		workingDirectory: "",
+		cfVersion: "",
+		worker: "",
+		previewName: "",
+		secrets: [],
+		githubToken: "gh-token",
+		comment: true,
+		...overrides,
+	};
+}
+
+describe("resolveExecutionPlan", () => {
+	it("runs `deploy` on push events", () => {
+		const plan = resolveExecutionPlan(
+			baseInputs({ worker: "api" }),
+			{ eventName: "push", payload: {} },
+			{},
+		);
+		expect(plan).toEqual({
+			skip: false,
+			mode: "deploy",
+			args: ["deploy", "--worker", "api"],
+			worker: "api",
+			isDryRun: false,
+		});
+	});
+
+	it("runs `previews deploy` on pull_request open/sync events", () => {
+		const plan = resolveExecutionPlan(
+			baseInputs(),
+			{
+				eventName: "pull_request",
+				payload: {
+					action: "synchronize",
+					pull_request: {
+						number: 17,
+						head: { repo: { full_name: "org/repo" } },
+					},
+					repository: { full_name: "org/repo" },
+				},
+			},
+			{},
+		);
+		expect(plan).toEqual({
+			skip: false,
+			mode: "preview-deploy",
+			args: ["previews", "deploy", "--preview-name", "pr-17"],
+			previewName: "pr-17",
+			worker: undefined,
+			isDryRun: false,
+		});
+	});
+
+	it("runs `previews delete --force` when a pull request closes", () => {
+		const plan = resolveExecutionPlan(
+			baseInputs({ worker: "api" }),
+			{
+				eventName: "pull_request",
+				payload: {
+					action: "closed",
+					pull_request: {
+						number: 17,
+						head: { repo: { full_name: "org/repo" } },
+					},
+					repository: { full_name: "org/repo" },
+				},
+			},
+			{},
+		);
+		expect(plan).toEqual({
+			skip: false,
+			mode: "preview-delete",
+			args: ["previews", "delete", "pr-17", "--force", "--worker", "api"],
+			previewName: "pr-17",
+			worker: "api",
+			isDryRun: false,
+		});
+	});
+
+	it("skips fork PRs cleanly when no Cloudflare API token is present", () => {
+		const plan = resolveExecutionPlan(
+			baseInputs({ apiToken: "" }),
+			{
+				eventName: "pull_request",
+				payload: {
+					action: "opened",
+					pull_request: {
+						number: 9,
+						head: { repo: { full_name: "contributor/repo" } },
+					},
+					repository: { full_name: "org/repo" },
+				},
+			},
+			{},
+		);
+		expect(plan.skip).toBe(true);
+	});
+
+	it("runs explicit commands even on fork PRs without a token (for dry-run)", () => {
+		const plan = resolveExecutionPlan(
+			baseInputs({ apiToken: "", command: "deploy --dry-run" }),
+			{
+				eventName: "pull_request",
+				payload: {
+					action: "opened",
+					pull_request: {
+						number: 9,
+						head: { repo: { full_name: "contributor/repo" } },
+					},
+					repository: { full_name: "org/repo" },
+				},
+			},
+			{},
+		);
+		expect(plan).toEqual({
+			skip: false,
+			mode: "deploy",
+			args: ["deploy", "--dry-run"],
+			previewName: undefined,
+			worker: undefined,
+			isDryRun: true,
+		});
+	});
+
+	it("forwards worker and preview-name to explicit preview commands without duplicating", () => {
+		const deployPlan = resolveExecutionPlan(
+			baseInputs({
+				command: "previews deploy",
+				worker: "api",
+				previewName: "feat-x",
+			}),
+			{ eventName: "workflow_dispatch", payload: {} },
+			{},
+		);
+		expect(deployPlan).toEqual({
+			skip: false,
+			mode: "preview-deploy",
+			args: [
+				"previews",
+				"deploy",
+				"--worker",
+				"api",
+				"--preview-name",
+				"feat-x",
+			],
+			previewName: "feat-x",
+			worker: "api",
+			isDryRun: false,
+		});
+
+		const deletePlan = resolveExecutionPlan(
+			baseInputs({
+				command: "previews delete --force",
+				previewName: "feat-x",
+			}),
+			{ eventName: "workflow_dispatch", payload: {} },
+			{},
+		);
+		expect(deletePlan).toEqual({
+			skip: false,
+			mode: "preview-delete",
+			args: ["previews", "delete", "feat-x", "--force"],
+			previewName: "feat-x",
+			worker: undefined,
+			isDryRun: false,
+		});
+	});
+});
+
+describe("run()", () => {
+	let inputs: Record<string, string>;
+
+	beforeEach(() => {
+		vi.clearAllMocks();
+		inputs = {
+			"api-token": "cf-token",
+			"account-id": "acct-1",
+			"github-token": "gh-token",
+			comment: "true",
+		};
+		vi.mocked(core.getInput).mockImplementation((name) => inputs[name] ?? "");
+		(github.context as { eventName: string; payload: unknown }).eventName =
+			"push";
+		(github.context as { eventName: string; payload: unknown }).payload = {};
+	});
+
+	it("deploys a preview on PR open, sets outputs, posts comment, and creates preview deployment", async () => {
+		(github.context as { eventName: string; payload: unknown }).eventName =
+			"pull_request";
+		(github.context as { eventName: string; payload: unknown }).payload = {
+			action: "opened",
+			pull_request: {
+				number: 42,
+				head: { repo: { full_name: "org/repo" } },
+			},
+			repository: { full_name: "org/repo" },
+		};
+
+		vi.mocked(cf.runCf).mockResolvedValue({
+			exitCode: 0,
+			stdout: "{}",
+			stderr: "",
+			entries: [
+				{
+					type: "preview",
+					worker_name: "my-worker",
+					preview_id: "prev-1",
+					preview_name: "pr-42",
+					preview_slug: "pr-42",
+					preview_urls: ["https://pr-42.my-worker.workers.dev"],
+					deployment_id: "dep-1",
+					deployment_urls: ["https://dep-1.my-worker.workers.dev"],
+				},
+			],
+		});
+
+		await run();
+
+		expect(core.setFailed).not.toHaveBeenCalled();
+		expect(core.setOutput).toHaveBeenCalledWith(
+			"deployment-url",
+			"https://pr-42.my-worker.workers.dev",
+		);
+		expect(core.setOutput).toHaveBeenCalledWith(
+			"preview-url",
+			"https://pr-42.my-worker.workers.dev",
+		);
+		expect(core.setOutput).toHaveBeenCalledWith(
+			"preview-deployment-url",
+			"https://dep-1.my-worker.workers.dev",
+		);
+		expect(core.setOutput).toHaveBeenCalledWith("preview-name", "pr-42");
+		expect(core.setOutput).toHaveBeenCalledWith("preview-id", "prev-1");
+		expect(core.setOutput).toHaveBeenCalledWith(
+			"preview-deployment-id",
+			"dep-1",
+		);
+		expect(core.setOutput).toHaveBeenCalledWith("worker-name", "my-worker");
+
+		expect(gh.createGitHubDeployment).toHaveBeenCalledWith(
+			expect.objectContaining({
+				environment: "preview/pr-42",
+				isProduction: false,
+				environmentUrl: "https://pr-42.my-worker.workers.dev",
+			}),
+		);
+		expect(gh.upsertPreviewComment).toHaveBeenCalledWith(
+			expect.objectContaining({
+				prNumber: 42,
+				workerName: "my-worker",
+				previewName: "pr-42",
+			}),
+		);
+		expect(gh.writePreviewSummary).toHaveBeenCalled();
+	});
+
+	it("respects comment: false on PR previews", async () => {
+		inputs.comment = "false";
+		(github.context as { eventName: string; payload: unknown }).eventName =
+			"pull_request";
+		(github.context as { eventName: string; payload: unknown }).payload = {
+			action: "opened",
+			pull_request: {
+				number: 42,
+				head: { repo: { full_name: "org/repo" } },
+			},
+			repository: { full_name: "org/repo" },
+		};
+
+		vi.mocked(cf.runCf).mockResolvedValue({
+			exitCode: 0,
+			stdout: "",
+			stderr: "",
+			entries: [
+				{
+					type: "preview",
+					worker_name: "my-worker",
+					preview_id: "prev-1",
+					preview_name: "pr-42",
+					preview_slug: "pr-42",
+					preview_urls: ["https://pr-42.my-worker.workers.dev"],
+					deployment_id: "dep-1",
+					deployment_urls: [],
+				},
+			],
+		});
+
+		await run();
+
+		expect(gh.upsertPreviewComment).not.toHaveBeenCalled();
+		expect(gh.createGitHubDeployment).toHaveBeenCalled();
+	});
+
+	it("handles 404 gracefully on PR-close preview deletion and cleans up GitHub state", async () => {
+		(github.context as { eventName: string; payload: unknown }).eventName =
+			"pull_request";
+		(github.context as { eventName: string; payload: unknown }).payload = {
+			action: "closed",
+			pull_request: {
+				number: 42,
+				head: { repo: { full_name: "org/repo" } },
+			},
+			repository: { full_name: "org/repo" },
+		};
+
+		vi.mocked(cf.runCf).mockResolvedValue({
+			exitCode: 1,
+			stdout: "",
+			stderr: "Error 404: Preview not found",
+			entries: [],
+		});
+
+		await run();
+
+		expect(core.setFailed).not.toHaveBeenCalled();
+		expect(gh.deactivatePreviewDeployments).toHaveBeenCalledWith(
+			expect.objectContaining({ previewName: "pr-42" }),
+		);
+		expect(gh.markPreviewCommentDeleted).toHaveBeenCalledWith(
+			expect.objectContaining({ prNumber: 42, previewName: "pr-42" }),
+		);
+		expect(gh.writePreviewDeletedSummary).toHaveBeenCalledWith(
+			expect.objectContaining({ previewName: "pr-42", alreadyDeleted: true }),
+		);
+	});
+
+	it("creates production deployment on push and skips deployments on --dry-run", async () => {
+		vi.mocked(cf.runCf).mockResolvedValue({
+			exitCode: 0,
+			stdout: "ok",
+			stderr: "",
+			entries: [
+				{
+					type: "deploy",
+					worker_name: "prod-worker",
+					version_id: "ver-9",
+					targets: ["https://prod-worker.workers.dev"],
+				},
+			],
+		});
+
+		await run();
+
+		expect(core.setOutput).toHaveBeenCalledWith(
+			"deployment-url",
+			"https://prod-worker.workers.dev",
+		);
+		expect(core.setOutput).toHaveBeenCalledWith("version-id", "ver-9");
+		expect(gh.createGitHubDeployment).toHaveBeenCalledWith(
+			expect.objectContaining({
+				environment: "production",
+				isProduction: true,
+			}),
+		);
+
+		vi.clearAllMocks();
+		inputs.command = "deploy --dry-run";
+		vi.mocked(cf.runCf).mockResolvedValue({
+			exitCode: 0,
+			stdout: "dry run",
+			stderr: "",
+			entries: [
+				{ type: "deploy", worker_name: "prod-worker", version_id: null },
+			],
+		});
+
+		await run();
+
+		expect(gh.createGitHubDeployment).not.toHaveBeenCalled();
+		expect(gh.writeDeploySummary).not.toHaveBeenCalled();
+	});
+
+	it("fails the action on non-404 cf command failures", async () => {
+		vi.mocked(cf.runCf).mockResolvedValue({
+			exitCode: 1,
+			stdout: "",
+			stderr: "Authentication error",
+			entries: [],
+		});
+
+		await run();
+
+		expect(core.setFailed).toHaveBeenCalledWith(
+			expect.stringContaining("failed with exit code 1"),
+		);
+	});
+
+	it("skips fork PRs without a Cloudflare API token and emits a notice", async () => {
+		inputs["api-token"] = "";
+		(github.context as { eventName: string; payload: unknown }).eventName =
+			"pull_request";
+		(github.context as { eventName: string; payload: unknown }).payload = {
+			action: "opened",
+			pull_request: {
+				number: 7,
+				head: { repo: { full_name: "contributor/repo" } },
+			},
+			repository: { full_name: "org/repo" },
+		};
+
+		await run();
+
+		expect(cf.runCf).not.toHaveBeenCalled();
+		expect(core.notice).toHaveBeenCalledWith(
+			expect.stringContaining("fork pull request"),
+		);
+		expect(core.setFailed).not.toHaveBeenCalled();
+	});
+
+	it("sets outputs and writes summary for workers versions create", async () => {
+		inputs.command = "workers versions create";
+		vi.mocked(cf.runCf).mockResolvedValue({
+			exitCode: 0,
+			stdout: "",
+			stderr: "",
+			entries: [
+				{
+					type: "version-upload",
+					worker_name: "api",
+					version_id: "ver-42",
+					preview_url: "https://ver-42-api.workers.dev",
+				},
+			],
+		});
+
+		await run();
+
+		expect(core.setOutput).toHaveBeenCalledWith(
+			"deployment-url",
+			"https://ver-42-api.workers.dev",
+		);
+		expect(core.setOutput).toHaveBeenCalledWith("worker-name", "api");
+		expect(core.setOutput).toHaveBeenCalledWith("version-id", "ver-42");
+		expect(gh.writeVersionSummary).toHaveBeenCalled();
+		expect(gh.createGitHubDeployment).not.toHaveBeenCalled();
+	});
+});

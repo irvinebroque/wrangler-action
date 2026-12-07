@@ -1,11 +1,17 @@
-name: Wrangler Action Self Testing
+name: cf-action Self Testing
+
 on:
   pull_request:
     branches:
       - main
 
+permissions:
+  contents: read
+  deployments: write
+  pull-requests: write
+
 jobs:
-  wrangler_action_self_testing:
+  test:
     runs-on: ubuntu-latest
     steps:
       - name: Checkout Repo
@@ -17,8 +23,11 @@ jobs:
           node-version: "24"
           cache: "npm"
 
-      - name: Install modules and build
-        run: npm ci && npm run build
+      - name: Install dependencies
+        run: npm ci
+
+      - name: Typecheck
+        run: npm run typecheck
 
       - name: Unit Tests
         run: npm run test
@@ -26,172 +35,67 @@ jobs:
       - name: Check Formatting
         run: npm run check
 
-      - name: Only build app
+      - name: Build Action
+        run: npm run build
+
+      - name: Install Fixture Dependencies
+        run: npm ci
+        working-directory: ./src/test/fixtures/worker
+
+      - name: Dry-run deploy with local cf
+        id: dry-run-local
         uses: ./
         with:
-          workingDirectory: "./src/test/fixtures/only-build"
-          apiToken: ${{ secrets.CLOUDFLARE_API_TOKEN }}
-          accountId: ${{ secrets.CLOUDFLARE_ACCOUNT_ID }}
+          working-directory: ./src/test/fixtures/worker
           command: deploy --dry-run
+          github-token: ""
 
-      - name: Only build app w/ quiet enabled
+      - name: Verify dry-run outputs
+        run: |
+          test "${{ steps.dry-run-local.outputs.worker-name }}" = "cf-action-test-worker"
+
+      - name: Dry-run deploy with explicit cf-version and secrets
         uses: ./
         with:
-          quiet: true
-          workingDirectory: "./src/test/fixtures/build-quiet"
-          apiToken: ${{ secrets.CLOUDFLARE_API_TOKEN }}
-          accountId: ${{ secrets.CLOUDFLARE_ACCOUNT_ID }}
+          working-directory: ./src/test/fixtures/worker
+          cf-version: latest
           command: deploy --dry-run
-
-      - name: Environment support
-        if: github.event.pull_request.head.repo.full_name == github.repository
-        uses: ./
-        with:
-          workingDirectory: "./src/test/fixtures/environment"
-          apiToken: ${{ secrets.CLOUDFLARE_API_TOKEN }}
-          accountId: ${{ secrets.CLOUDFLARE_ACCOUNT_ID }}
-          environment: dev
-          preCommands: npx wrangler deploy --env dev # https://github.com/cloudflare/wrangler-action/issues/162
-          postCommands: npx wrangler delete --name wrangler-action-dev-environment-test --force
           secrets: |
             SECRET1
             SECRET2
+          github-token: ""
         env:
-          SECRET1: ${{ secrets.SECRET1 }}
-          SECRET2: ${{ secrets.SECRET2 }}
+          SECRET1: dry-run-secret-1
+          SECRET2: dry-run-secret-2
 
-      # START Setup and teardown of Workers w/ Secrets Tests
-      - name: Deploy app secrets w/ hardcoded Wrangler v2
-        if: github.event.pull_request.head.repo.full_name == github.repository
-        uses: ./
-        with:
-          wranglerVersion: "2.20.0"
-          workingDirectory: "./src/test/fixtures/secrets-v2"
-          apiToken: ${{ secrets.CLOUDFLARE_API_TOKEN }}
-          accountId: ${{ secrets.CLOUDFLARE_ACCOUNT_ID }}
-          secrets: |
-            SECRET1
-            SECRET2
-        env:
-          SECRET1: ${{ secrets.SECRET1 }}
-          SECRET2: ${{ secrets.SECRET2 }}
-
-      - name: Health Check Deployed Worker
-        if: github.event.pull_request.head.repo.full_name == github.repository
-        run: node .github/workflows/workerHealthCheck.ts wrangler-action-test-secrets-v2
-        shell: bash
-
-      - name: Deploy app secrets w/ default version
-        if: github.event.pull_request.head.repo.full_name == github.repository
-        uses: ./
-        with:
-          workingDirectory: "./src/test/fixtures/secrets-default"
-          apiToken: ${{ secrets.CLOUDFLARE_API_TOKEN }}
-          accountId: ${{ secrets.CLOUDFLARE_ACCOUNT_ID }}
-          secrets: |
-            SECRET1
-            SECRET2
-        env:
-          SECRET1: ${{ secrets.SECRET1 }}
-          SECRET2: ${{ secrets.SECRET2 }}
-
-      - name: Health Check Deployed Worker
-        if: github.event.pull_request.head.repo.full_name == github.repository
-        run: node .github/workflows/workerHealthCheck.ts wrangler-action-test-secrets-default
-        shell: bash
-
-      - name: Clean Up Deployed Workers
-        if: github.event.pull_request.head.repo.full_name == github.repository
-        uses: ./
-        with:
-          workingDirectory: "./src/test/fixtures/secrets-default"
-          apiToken: ${{ secrets.CLOUDFLARE_API_TOKEN }}
-          accountId: ${{ secrets.CLOUDFLARE_ACCOUNT_ID }}
-          command: delete --name wrangler-action-test-secrets-v2 --force
-          postCommands: npx wrangler delete --name wrangler-action-test-secrets-default --force
-      # END Setup and teardown of Workers w/ Secrets Tests
-
-      # START Setup and teardown of Workers Preview Tests
       - name: Deploy Workers Preview
         if: vars.WORKERS_PREVIEWS_LIVE == 'true' && github.event.pull_request.head.repo.full_name == github.repository
         id: preview
         uses: ./
         with:
-          workingDirectory: "./src/test/fixtures/only-build"
-          wranglerVersion: "4.136.3"
-          apiToken: ${{ secrets.CLOUDFLARE_API_TOKEN }}
-          accountId: ${{ secrets.CLOUDFLARE_ACCOUNT_ID }}
-          command: preview --name wrangler-action-ci-test
+          working-directory: ./src/test/fixtures/worker
+          api-token: ${{ secrets.CLOUDFLARE_API_TOKEN }}
+          account-id: ${{ secrets.CLOUDFLARE_ACCOUNT_ID }}
+          preview-name: cf-action-ci-${{ github.event.pull_request.number }}
+          secrets: |
+            SECRET1
+            SECRET2
+        env:
+          SECRET1: ${{ secrets.SECRET1 }}
+          SECRET2: ${{ secrets.SECRET2 }}
 
       - name: Health Check Workers Preview
         if: vars.WORKERS_PREVIEWS_LIVE == 'true' && github.event.pull_request.head.repo.full_name == github.repository
-        run: node .github/workflows/previewHealthCheck.ts "${{ steps.preview.outputs.preview-url }}"
+        run: |
+          node .github/workflows/previewHealthCheck.ts "${{ steps.preview.outputs.preview-url }}"
+          node .github/workflows/previewHealthCheck.ts "${{ steps.preview.outputs.preview-url }}" /secret-health-check
 
       - name: Clean Up Workers Preview
-        if: vars.WORKERS_PREVIEWS_LIVE == 'true' && github.event.pull_request.head.repo.full_name == github.repository
+        if: always() && vars.WORKERS_PREVIEWS_LIVE == 'true' && github.event.pull_request.head.repo.full_name == github.repository && steps.preview.outcome == 'success'
         uses: ./
         with:
-          workingDirectory: "./src/test/fixtures/only-build"
-          wranglerVersion: "4.136.3"
-          apiToken: ${{ secrets.CLOUDFLARE_API_TOKEN }}
-          accountId: ${{ secrets.CLOUDFLARE_ACCOUNT_ID }}
-          command: preview delete --name wrangler-action-ci-test --skip-confirmation
-      # END Setup and teardown of Workers Preview Tests
-
-      - name: Support packageManager variable
-        uses: ./
-        with:
-          workingDirectory: "./src/test/fixtures/specify-package-manager"
-          packageManager: "npm"
-          apiToken: ${{ secrets.CLOUDFLARE_API_TOKEN }}
-          accountId: ${{ secrets.CLOUDFLARE_ACCOUNT_ID }}
-          command: deploy --dry-run
-
-      - name: Support unspecified packageManager with no lockfile
-        uses: ./
-        with:
-          workingDirectory: "./src/test/fixtures/unspecified-package-manager"
-          apiToken: ${{ secrets.CLOUDFLARE_API_TOKEN }}
-          accountId: ${{ secrets.CLOUDFLARE_ACCOUNT_ID }}
-          command: deploy --dry-run
-
-      - name: Support npm package manager
-        uses: ./
-        with:
-          workingDirectory: "./src/test/fixtures/npm"
-          apiToken: ${{ secrets.CLOUDFLARE_API_TOKEN }}
-          accountId: ${{ secrets.CLOUDFLARE_ACCOUNT_ID }}
-          command: deploy --dry-run
-
-      - name: Install yarn
-        run: npm i -g yarn
-
-      - name: Support yarn package manager
-        uses: ./
-        with:
-          workingDirectory: "./src/test/fixtures/yarn"
-          apiToken: ${{ secrets.CLOUDFLARE_API_TOKEN }}
-          accountId: ${{ secrets.CLOUDFLARE_ACCOUNT_ID }}
-          command: deploy --dry-run
-
-      - name: Install pnpm
-        run: npm i -g pnpm@10
-
-      - name: Support pnpm package manager
-        uses: ./
-        with:
-          workingDirectory: "./src/test/fixtures/pnpm"
-          apiToken: ${{ secrets.CLOUDFLARE_API_TOKEN }}
-          accountId: ${{ secrets.CLOUDFLARE_ACCOUNT_ID }}
-          command: deploy --dry-run
-
-      - name: Change directory to pre-installed-wrangler and install dependencies
-        run: |
-          cd ./src/test/fixtures/pre-installed-wrangler
-          npm install
-
-      - name: Support pre-installed wrangler
-        uses: ./
-        with:
-          workingDirectory: "./src/test/fixtures/pre-installed-wrangler"
-          command: action-test
+          working-directory: ./src/test/fixtures/worker
+          api-token: ${{ secrets.CLOUDFLARE_API_TOKEN }}
+          account-id: ${{ secrets.CLOUDFLARE_ACCOUNT_ID }}
+          worker: cf-action-test-worker
+          command: previews delete cf-action-ci-${{ github.event.pull_request.number }} --force

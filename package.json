@@ -1,23 +1,24 @@
 {
-	"name": "wrangler-action",
-	"version": "4.1.3",
-	"description": "GitHub Action to use [Wrangler](https://developers.cloudflare.com/workers/cli-wrangler/).",
-	"author": "wrangler@cloudflare.com",
+	"name": "cf-action",
+	"version": "1.0.0",
+	"description": "GitHub Action for deploying Cloudflare Workers and Worker Previews with the cf CLI.",
+	"author": "Cloudflare, Inc.",
 	"license": "MIT OR Apache-2.0",
 	"bugs": {
-		"url": "https://github.com/cloudflare/wrangler-action/issues"
+		"url": "https://github.com/cloudflare/cf-action/issues"
 	},
-	"homepage": "https://github.com/cloudflare/wrangler-action#readme",
+	"homepage": "https://github.com/cloudflare/cf-action#readme",
 	"repository": {
 		"type": "git",
-		"url": "git+https://github.com/cloudflare/wrangler-action.git"
+		"url": "git+https://github.com/cloudflare/cf-action.git"
 	},
 	"keywords": [
-		"script",
+		"cf",
 		"cli",
-		"serverless",
 		"cloudflare",
 		"cloudflare-workers",
+		"github-action",
+		"previews",
 		"typescript"
 	],
 	"type": "module",
@@ -25,33 +26,23 @@
 	"scripts": {
 		"build": "npx ncc build ./src/index.ts && mv ./dist/index.js ./dist/index.mjs",
 		"release": "./scripts/release.sh",
-		"test": "vitest",
+		"test": "vitest run",
+		"typecheck": "tsc --noEmit",
 		"format": "prettier --write .",
 		"check": "prettier --check ."
 	},
 	"dependencies": {
 		"@actions/core": "^1.11.1",
 		"@actions/exec": "^1.1.1",
-		"@actions/github": "^6.0.0",
-		"zod": "^3.23.8"
+		"@actions/github": "^6.0.0"
 	},
 	"devDependencies": {
 		"@changesets/changelog-github": "^0.5.0",
 		"@changesets/cli": "^2.27.12",
-		"@cloudflare/workers-types": "^4.20241022.0",
-		"@types/mock-fs": "^4.13.4",
 		"@types/node": "^22.9.0",
-		"@types/semver": "^7.5.8",
 		"@vercel/ncc": "^0.38.2",
-		"better-result": "^2.9.2",
-		"mock-fs": "^5.4.1",
-		"msw": "^2.6.4",
 		"prettier": "^3.3.3",
-		"semver": "^7.6.3",
 		"typescript": "^5.6.3",
 		"vitest": "^3.2.4"
-	},
-	"overrides": {
-		"undici": "^6.23.1"
 	}
 }
