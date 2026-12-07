@@ -673,6 +673,77 @@ describe("run()", () => {
 		);
 	});
 
+	it("scopes GitHub Deployment environments by worker when worker input is provided and logs unexpected task rejections", async () => {
+		inputs.worker = "api";
+		(github.context as { eventName: string; payload: unknown }).eventName =
+			"pull_request";
+		(github.context as { eventName: string; payload: unknown }).payload = {
+			action: "opened",
+			pull_request: {
+				number: 42,
+				head: { repo: { full_name: "org/repo" } },
+			},
+			repository: { full_name: "org/repo" },
+		};
+
+		vi.mocked(cf.runCf).mockResolvedValue({
+			exitCode: 0,
+			stdout: "",
+			stderr: "",
+			entries: [
+				{
+					type: "preview",
+					worker_name: "api",
+					preview_id: "prev-1",
+					preview_name: "pr-42",
+					preview_slug: "pr-42",
+					preview_urls: ["https://pr-42.api.workers.dev"],
+					deployment_id: "dep-1",
+					deployment_urls: [],
+				},
+			],
+		});
+		vi.mocked(gh.upsertPreviewComment).mockRejectedValueOnce(
+			new Error("unexpected octokit crash"),
+		);
+
+		await run();
+
+		expect(gh.createGitHubDeployment).toHaveBeenCalledWith(
+			expect.objectContaining({
+				environment: "preview/api/pr-42",
+			}),
+		);
+		expect(core.warning).toHaveBeenCalledWith(
+			expect.stringContaining("unexpected octokit crash"),
+		);
+
+		vi.clearAllMocks();
+		(github.context as { eventName: string; payload: unknown }).payload = {
+			action: "closed",
+			pull_request: {
+				number: 42,
+				head: { repo: { full_name: "org/repo" } },
+			},
+			repository: { full_name: "org/repo" },
+		};
+		vi.mocked(cf.runCf).mockResolvedValue({
+			exitCode: 0,
+			stdout: "",
+			stderr: "",
+			entries: [],
+		});
+
+		await run();
+
+		expect(gh.deactivatePreviewDeployments).toHaveBeenCalledWith(
+			expect.objectContaining({
+				previewName: "pr-42",
+				workerName: "api",
+			}),
+		);
+	});
+
 	it("sets outputs and writes summary for workers versions create", async () => {
 		inputs.command = "workers versions create";
 		vi.mocked(cf.runCf).mockResolvedValue({

@@ -8,11 +8,76 @@ import type {
 
 type Octokit = ReturnType<typeof github.getOctokit>;
 
+function sanitizeMarkerValue(value: string): string {
+	return (
+		value
+			.replace(/[^a-zA-Z0-9._/-]+/g, "-")
+			// HTML comments must not contain "--" inside the body.
+			.replace(/-{2,}/g, "-")
+			.replace(/^-+|-+$/g, "") || "default"
+	);
+}
+
+function escapeMarkdownCell(value: string): string {
+	return value
+		.replace(/\r?\n/g, " ")
+		.replace(/\|/g, "\\|")
+		.replace(/</g, "&lt;")
+		.replace(/>/g, "&gt;");
+}
+
+function formatInlineCode(value: string): string {
+	const clean = value.replace(/\r?\n/g, " ").replace(/\|/g, "\\|");
+	const runs = clean.match(/`+/g);
+	const fenceLength = runs ? Math.max(...runs.map((r) => r.length)) + 1 : 1;
+	const fence = "`".repeat(fenceLength);
+	const padded =
+		clean.startsWith("`") || clean.endsWith("`") ? ` ${clean} ` : clean;
+	return `${fence}${padded}${fence}`;
+}
+
+function formatSafeUrl(url: string): string {
+	return escapeMarkdownCell(url.trim());
+}
+
+function formatMarkdownLink(label: string, url: string): string {
+	const safeUrl = url
+		.trim()
+		.replace(/\(/g, "%28")
+		.replace(/\)/g, "%29")
+		.replace(/[\s<>]/g, encodeURIComponent);
+	return `[${escapeMarkdownCell(label)}](${safeUrl})`;
+}
+
+export function buildPreviewEnvironmentName(
+	previewName: string,
+	workerName?: string,
+): string {
+	return workerName
+		? `preview/${workerName}/${previewName}`
+		: `preview/${previewName}`;
+}
+
+export function buildProductionEnvironmentName(workerName?: string): string {
+	return workerName ? `production/${workerName}` : "production";
+}
+
 function commentMarker(
 	workerName: string | undefined,
 	previewName: string,
 ): string {
-	return `<!-- cf-action-preview worker=${workerName || "default"} preview=${previewName} -->`;
+	const safeWorker = sanitizeMarkerValue(workerName || "default");
+	const safePreview = sanitizeMarkerValue(previewName);
+	return `<!-- cf-action-preview worker=${safeWorker} preview=${safePreview} -->`;
+}
+
+function isBotComment(comment: {
+	user?: { type?: string | null; login?: string | null } | null;
+}): boolean {
+	return (
+		comment.user?.type === "Bot" ||
+		Boolean(comment.user?.login?.endsWith("[bot]"))
+	);
 }
 
 function getHttpStatus(error: unknown): number | undefined {
@@ -29,12 +94,7 @@ function getDeployRef(): string {
 	const pr = github.context.payload.pull_request as
 		| { head?: { sha?: string } }
 		| undefined;
-	return (
-		pr?.head?.sha ||
-		process.env.GITHUB_HEAD_REF ||
-		github.context.sha ||
-		github.context.ref
-	);
+	return pr?.head?.sha || github.context.sha || github.context.ref;
 }
 
 function shortCommit(): string | undefined {
@@ -127,30 +187,37 @@ export async function createGitHubDeployment(params: {
 export async function deactivatePreviewDeployments(params: {
 	githubToken?: string;
 	previewName: string;
+	workerName?: string;
 }): Promise<void> {
 	if (!params.githubToken) {
 		return;
 	}
-	const environment = `preview/${params.previewName}`;
+	const environment = buildPreviewEnvironmentName(
+		params.previewName,
+		params.workerName,
+	);
 	const octokit: Octokit = github.getOctokit(params.githubToken);
 	const { owner, repo } = github.context.repo;
 
 	try {
-		const { data: deployments } = await octokit.rest.repos.listDeployments({
-			owner,
-			repo,
-			environment,
-			per_page: 20,
-		});
-
-		for (const deployment of deployments) {
-			await octokit.rest.repos.createDeploymentStatus({
+		for await (const { data: deployments } of octokit.paginate.iterator(
+			octokit.rest.repos.listDeployments,
+			{
 				owner,
 				repo,
-				deployment_id: deployment.id,
-				state: "inactive",
-				description: "Cloudflare Worker Preview deleted",
-			});
+				environment,
+				per_page: 100,
+			},
+		)) {
+			for (const deployment of deployments) {
+				await octokit.rest.repos.createDeploymentStatus({
+					owner,
+					repo,
+					deployment_id: deployment.id,
+					state: "inactive",
+					description: "Cloudflare Worker Preview deleted",
+				});
+			}
 		}
 	} catch (error) {
 		if (getHttpStatus(error) === 403) {
@@ -175,20 +242,24 @@ export function formatPreviewCommentBody(params: {
 }): string {
 	const rows: string[] = [];
 	if (params.workerName) {
-		rows.push(`| **Worker** | \`${params.workerName}\` |`);
+		rows.push(`| **Worker** | ${formatInlineCode(params.workerName)} |`);
 	}
-	rows.push(`| **Preview** | \`${params.previewName}\` |`);
+	rows.push(`| **Preview** | ${formatInlineCode(params.previewName)} |`);
 	if (params.previewUrl) {
-		rows.push(`| **Preview URL** | ${params.previewUrl} |`);
+		rows.push(`| **Preview URL** | ${formatSafeUrl(params.previewUrl)} |`);
 	}
 	if (params.deploymentUrl) {
-		rows.push(`| **Deployment URL** | ${params.deploymentUrl} |`);
+		rows.push(
+			`| **Deployment URL** | ${formatSafeUrl(params.deploymentUrl)} |`,
+		);
 	}
 	if (params.commit) {
-		rows.push(`| **Commit** | \`${params.commit}\` |`);
+		rows.push(`| **Commit** | ${formatInlineCode(params.commit)} |`);
 	}
 	if (params.dashboardUrl) {
-		rows.push(`| **Dashboard** | [View Preview](${params.dashboardUrl}) |`);
+		rows.push(
+			`| **Dashboard** | ${formatMarkdownLink("View Preview", params.dashboardUrl)} |`,
+		);
 	}
 
 	return [
@@ -222,19 +293,30 @@ export async function upsertPreviewComment(params: {
 	});
 
 	try {
-		const { data: comments } = await octokit.rest.issues.listComments({
-			owner,
-			repo,
-			issue_number: params.prNumber,
-			per_page: 100,
-		});
-		const existing = comments.find((c) => c.body?.includes(marker));
+		let existingId: number | undefined;
+		for await (const { data: comments } of octokit.paginate.iterator(
+			octokit.rest.issues.listComments,
+			{
+				owner,
+				repo,
+				issue_number: params.prNumber,
+				per_page: 100,
+			},
+		)) {
+			const match = comments.find(
+				(c) => isBotComment(c) && c.body?.includes(marker),
+			);
+			if (match) {
+				existingId = match.id;
+				break;
+			}
+		}
 
-		if (existing) {
+		if (existingId !== undefined) {
 			await octokit.rest.issues.updateComment({
 				owner,
 				repo,
-				comment_id: existing.id,
+				comment_id: existingId,
 				body,
 			});
 		} else {
@@ -269,32 +351,38 @@ export async function markPreviewCommentDeleted(params: {
 	}
 	const octokit: Octokit = github.getOctokit(params.githubToken);
 	const { owner, repo } = github.context.repo;
+	const safePreview = sanitizeMarkerValue(params.previewName);
 
 	try {
-		const { data: comments } = await octokit.rest.issues.listComments({
-			owner,
-			repo,
-			issue_number: params.prNumber,
-			per_page: 100,
-		});
-		const matching = comments.filter((c) => {
-			if (!c.body) {
-				return false;
+		const matching: Array<{ id: number; body?: string }> = [];
+		for await (const { data: comments } of octokit.paginate.iterator(
+			octokit.rest.issues.listComments,
+			{
+				owner,
+				repo,
+				issue_number: params.prNumber,
+				per_page: 100,
+			},
+		)) {
+			for (const c of comments) {
+				if (!c.body || !isBotComment(c)) {
+					continue;
+				}
+				const isMatch = params.workerName
+					? c.body.includes(
+							commentMarker(params.workerName, params.previewName),
+						)
+					: c.body.includes("<!-- cf-action-preview ") &&
+						c.body.includes(` preview=${safePreview} -->`);
+				if (isMatch) {
+					matching.push({ id: c.id, body: c.body });
+				}
 			}
-			if (params.workerName) {
-				return c.body.includes(
-					commentMarker(params.workerName, params.previewName),
-				);
-			}
-			return (
-				c.body.includes("<!-- cf-action-preview ") &&
-				c.body.includes(` preview=${params.previewName} -->`)
-			);
-		});
+		}
 
 		for (const comment of matching) {
 			const markerMatch = comment.body?.match(
-				/<!-- cf-action-preview [^>]+ -->/,
+				/<!-- cf-action-preview worker=[a-zA-Z0-9._/-]+ preview=[a-zA-Z0-9._/-]+ -->/,
 			);
 			const marker =
 				markerMatch?.[0] ??
@@ -303,14 +391,24 @@ export async function markPreviewCommentDeleted(params: {
 				marker,
 				"## Cloudflare Worker Preview",
 				"",
-				`Preview \`${params.previewName}\` has been deleted.`,
+				`Preview ${formatInlineCode(params.previewName)} has been deleted.`,
 			].join("\n");
-			await octokit.rest.issues.updateComment({
-				owner,
-				repo,
-				comment_id: comment.id,
-				body,
-			});
+			try {
+				await octokit.rest.issues.updateComment({
+					owner,
+					repo,
+					comment_id: comment.id,
+					body,
+				});
+			} catch (error) {
+				if (getHttpStatus(error) === 403) {
+					core.info(
+						`Skipping PR preview comment cleanup for comment ${comment.id}: token cannot edit this comment.`,
+					);
+					continue;
+				}
+				throw error;
+			}
 		}
 	} catch (error) {
 		if (getHttpStatus(error) === 403) {
@@ -329,13 +427,18 @@ async function writeSummaryTable(
 	heading: string,
 	rows: [string, string][],
 ): Promise<void> {
+	if (!process.env.GITHUB_STEP_SUMMARY) {
+		return;
+	}
 	try {
 		const lines = [
 			`## ${heading}`,
 			"",
 			"| | |",
 			"| --- | --- |",
-			...rows.map(([label, value]) => `| **${label}** | ${value} |`),
+			...rows.map(
+				([label, value]) => `| **${escapeMarkdownCell(label)}** | ${value} |`,
+			),
 			"",
 		];
 		await core.summary.addRaw(lines.join("\n")).write();
@@ -354,17 +457,17 @@ export async function writePreviewSummary(
 	const rows: [string, string][] = [];
 	const resolvedWorker = entry.worker_name || workerName;
 	if (resolvedWorker) {
-		rows.push(["Worker", `\`${resolvedWorker}\``]);
+		rows.push(["Worker", formatInlineCode(resolvedWorker)]);
 	}
-	rows.push(["Preview", `\`${entry.preview_name}\``]);
+	rows.push(["Preview", formatInlineCode(entry.preview_name)]);
 	if (entry.preview_urls?.[0]) {
-		rows.push(["Preview URL", entry.preview_urls[0]]);
+		rows.push(["Preview URL", formatSafeUrl(entry.preview_urls[0])]);
 	}
 	if (entry.deployment_urls?.[0]) {
-		rows.push(["Deployment URL", entry.deployment_urls[0]]);
+		rows.push(["Deployment URL", formatSafeUrl(entry.deployment_urls[0])]);
 	}
 	if (dashboardUrl) {
-		rows.push(["Dashboard", `[View Preview](${dashboardUrl})`]);
+		rows.push(["Dashboard", formatMarkdownLink("View Preview", dashboardUrl)]);
 	}
 	await writeSummaryTable("Cloudflare Worker Preview", rows);
 }
@@ -377,16 +480,19 @@ export async function writeDeploySummary(
 	const rows: [string, string][] = [];
 	const resolvedWorker = entry.worker_name || workerName;
 	if (resolvedWorker) {
-		rows.push(["Worker", `\`${resolvedWorker}\``]);
+		rows.push(["Worker", formatInlineCode(resolvedWorker)]);
 	}
 	if (entry.targets && entry.targets.length > 0) {
-		rows.push(["URL", entry.targets.join("<br>")]);
+		rows.push(["URL", entry.targets.map(formatSafeUrl).join("<br>")]);
 	}
 	if (entry.version_id) {
-		rows.push(["Version ID", `\`${entry.version_id}\``]);
+		rows.push(["Version ID", formatInlineCode(entry.version_id)]);
 	}
 	if (dashboardUrl) {
-		rows.push(["Dashboard", `[View Deployments](${dashboardUrl})`]);
+		rows.push([
+			"Dashboard",
+			formatMarkdownLink("View Deployments", dashboardUrl),
+		]);
 	}
 	await writeSummaryTable("Cloudflare Worker Deployment", rows);
 }
@@ -398,13 +504,13 @@ export async function writeVersionSummary(
 	const rows: [string, string][] = [];
 	const resolvedWorker = entry.worker_name || workerName;
 	if (resolvedWorker) {
-		rows.push(["Worker", `\`${resolvedWorker}\``]);
+		rows.push(["Worker", formatInlineCode(resolvedWorker)]);
 	}
 	if (entry.version_id) {
-		rows.push(["Version ID", `\`${entry.version_id}\``]);
+		rows.push(["Version ID", formatInlineCode(entry.version_id)]);
 	}
 	if (entry.preview_url) {
-		rows.push(["Preview URL", entry.preview_url]);
+		rows.push(["Preview URL", formatSafeUrl(entry.preview_url)]);
 	}
 	await writeSummaryTable("Cloudflare Worker Version Upload", rows);
 }
@@ -416,9 +522,9 @@ export async function writePreviewDeletedSummary(params: {
 }): Promise<void> {
 	const rows: [string, string][] = [];
 	if (params.workerName) {
-		rows.push(["Worker", `\`${params.workerName}\``]);
+		rows.push(["Worker", formatInlineCode(params.workerName)]);
 	}
-	rows.push(["Preview", `\`${params.previewName}\``]);
+	rows.push(["Preview", formatInlineCode(params.previewName)]);
 	rows.push(["Status", params.alreadyDeleted ? "Already deleted" : "Deleted"]);
 	await writeSummaryTable("Cloudflare Worker Preview Cleanup", rows);
 }

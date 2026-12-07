@@ -23,6 +23,8 @@ import {
 import {
 	buildDeployDashboardUrl,
 	buildPreviewDashboardUrl,
+	buildPreviewEnvironmentName,
+	buildProductionEnvironmentName,
 	createGitHubDeployment,
 	deactivatePreviewDeployments,
 	markPreviewCommentDeleted,
@@ -296,6 +298,17 @@ function setBoundedOutput(name: string, value: string): void {
 	core.setOutput(name, bounded);
 }
 
+async function awaitTasks(tasks: Promise<void>[]): Promise<void> {
+	const results = await Promise.allSettled(tasks);
+	for (const result of results) {
+		if (result.status === "rejected") {
+			core.warning(
+				`Post-deploy GitHub integration failed: ${result.reason instanceof Error ? result.reason.message : String(result.reason)}`,
+			);
+		}
+	}
+}
+
 export async function run(): Promise<void> {
 	try {
 		const inputs = readInputs();
@@ -403,7 +416,10 @@ export async function run(): Promise<void> {
 				const tasks: Promise<void>[] = [
 					createGitHubDeployment({
 						githubToken: inputs.githubToken || undefined,
-						environment: `preview/${previewEntry.preview_name}`,
+						environment: buildPreviewEnvironmentName(
+							previewEntry.preview_name,
+							plan.worker,
+						),
 						isProduction: false,
 						description: "Cloudflare Worker Preview",
 						environmentUrl: previewUrl,
@@ -424,7 +440,7 @@ export async function run(): Promise<void> {
 						}),
 					);
 				}
-				await Promise.allSettled(tasks);
+				await awaitTasks(tasks);
 			}
 			return;
 		}
@@ -442,10 +458,10 @@ export async function run(): Promise<void> {
 					accountId: effectiveAccountId,
 					workerName,
 				});
-				await Promise.allSettled([
+				await awaitTasks([
 					createGitHubDeployment({
 						githubToken: inputs.githubToken || undefined,
-						environment: "production",
+						environment: buildProductionEnvironmentName(plan.worker),
 						isProduction: true,
 						description: "Cloudflare Worker",
 						environmentUrl: deploymentUrl,
@@ -474,6 +490,7 @@ export async function run(): Promise<void> {
 				deactivatePreviewDeployments({
 					githubToken: inputs.githubToken || undefined,
 					previewName: plan.previewName,
+					workerName: plan.worker,
 				}),
 				writePreviewDeletedSummary({
 					previewName: plan.previewName,
@@ -491,7 +508,7 @@ export async function run(): Promise<void> {
 					}),
 				);
 			}
-			await Promise.allSettled(tasks);
+			await awaitTasks(tasks);
 		}
 	} catch (error) {
 		core.setFailed(error instanceof Error ? error.message : String(error));

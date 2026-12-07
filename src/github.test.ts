@@ -4,6 +4,8 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import {
 	buildDeployDashboardUrl,
 	buildPreviewDashboardUrl,
+	buildPreviewEnvironmentName,
+	buildProductionEnvironmentName,
 	createGitHubDeployment,
 	deactivatePreviewDeployments,
 	formatPreviewCommentBody,
@@ -40,6 +42,9 @@ vi.mock("@actions/github", () => ({
 
 function makeMockOctokit() {
 	return {
+		paginate: {
+			iterator: vi.fn(),
+		},
 		rest: {
 			repos: {
 				createDeployment: vi.fn(),
@@ -53,6 +58,14 @@ function makeMockOctokit() {
 			},
 		},
 	};
+}
+
+function asyncPages<T>(pages: T[][]) {
+	return (async function* () {
+		for (const data of pages) {
+			yield { data };
+		}
+	})();
 }
 
 describe("github helpers", () => {
@@ -151,28 +164,45 @@ describe("github helpers", () => {
 		expect(core.warning).not.toHaveBeenCalled();
 	});
 
-	it("deactivates preview deployments on PR close", async () => {
-		octokit.rest.repos.listDeployments.mockResolvedValue({
-			data: [{ id: 10 }, { id: 11 }],
-		});
+	it("scopes deployment environment names per worker when worker is specified", () => {
+		expect(buildPreviewEnvironmentName("pr-42")).toBe("preview/pr-42");
+		expect(buildPreviewEnvironmentName("pr-42", "api")).toBe(
+			"preview/api/pr-42",
+		);
+		expect(buildProductionEnvironmentName()).toBe("production");
+		expect(buildProductionEnvironmentName("api")).toBe("production/api");
+	});
+
+	it("deactivates paginated preview deployments on PR close with worker scoping", async () => {
+		octokit.paginate.iterator.mockReturnValueOnce(
+			asyncPages([[{ id: 10 }], [{ id: 11 }]]),
+		);
 		octokit.rest.repos.createDeploymentStatus.mockResolvedValue({});
 
 		await deactivatePreviewDeployments({
 			githubToken: "gh-token",
 			previewName: "pr-42",
+			workerName: "api",
 		});
 
-		expect(octokit.rest.repos.listDeployments).toHaveBeenCalledWith(
-			expect.objectContaining({ environment: "preview/pr-42" }),
+		expect(octokit.paginate.iterator).toHaveBeenCalledWith(
+			octokit.rest.repos.listDeployments,
+			expect.objectContaining({
+				environment: "preview/api/pr-42",
+				per_page: 100,
+			}),
 		);
 		expect(octokit.rest.repos.createDeploymentStatus).toHaveBeenCalledTimes(2);
 		expect(octokit.rest.repos.createDeploymentStatus).toHaveBeenCalledWith(
 			expect.objectContaining({ deployment_id: 10, state: "inactive" }),
 		);
+		expect(octokit.rest.repos.createDeploymentStatus).toHaveBeenCalledWith(
+			expect.objectContaining({ deployment_id: 11, state: "inactive" }),
+		);
 	});
 
-	it("creates and updates sticky PR comments scoped per worker", async () => {
-		octokit.rest.issues.listComments.mockResolvedValueOnce({ data: [] });
+	it("creates and updates sticky PR comments scoped per worker across pages while ignoring non-bot spoofing", async () => {
+		octokit.paginate.iterator.mockReturnValueOnce(asyncPages([[]]));
 		octokit.rest.issues.createComment.mockResolvedValue({});
 
 		await upsertPreviewComment({
@@ -193,19 +223,30 @@ describe("github helpers", () => {
 			}),
 		);
 
-		// Second call updates existing comment for "api", ignoring another worker's comment.
-		octokit.rest.issues.listComments.mockResolvedValueOnce({
-			data: [
-				{
-					id: 1,
-					body: "<!-- cf-action-preview worker=web preview=pr-42 -->\nweb",
-				},
-				{
-					id: 2,
-					body: "<!-- cf-action-preview worker=api preview=pr-42 -->\nold",
-				},
-			],
-		});
+		// Second call finds bot comment on page 2, ignoring another worker and a human spoof.
+		octokit.paginate.iterator.mockReturnValueOnce(
+			asyncPages([
+				[
+					{
+						id: 99,
+						user: { type: "User", login: "attacker" },
+						body: "<!-- cf-action-preview worker=api preview=pr-42 -->\nspoofed",
+					},
+					{
+						id: 1,
+						user: { type: "Bot", login: "github-actions[bot]" },
+						body: "<!-- cf-action-preview worker=web preview=pr-42 -->\nweb",
+					},
+				],
+				[
+					{
+						id: 2,
+						user: { type: "Bot", login: "github-actions[bot]" },
+						body: "<!-- cf-action-preview worker=api preview=pr-42 -->\nold",
+					},
+				],
+			]),
+		);
 		octokit.rest.issues.updateComment.mockResolvedValue({});
 
 		await upsertPreviewComment({
@@ -224,20 +265,47 @@ describe("github helpers", () => {
 		);
 	});
 
-	it("updates matching sticky PR comments on deletion without creating new ones", async () => {
-		octokit.rest.issues.listComments.mockResolvedValueOnce({
-			data: [
-				{
-					id: 7,
-					body: formatPreviewCommentBody({
-						workerName: "api",
-						previewName: "pr-42",
-						previewUrl: "https://pr-42.api.workers.dev",
-					}),
-				},
-			],
-		});
-		octokit.rest.issues.updateComment.mockResolvedValue({});
+	it("updates matching bot PR comments on deletion, skips non-bot comments, and tolerates per-comment 403", async () => {
+		octokit.paginate.iterator.mockReturnValueOnce(
+			asyncPages([
+				[
+					{
+						id: 5,
+						user: { type: "User", login: "someone" },
+						body: formatPreviewCommentBody({
+							workerName: "api",
+							previewName: "pr-42",
+							previewUrl: "https://pr-42.api.workers.dev",
+						}),
+					},
+					{
+						id: 6,
+						user: { type: "Bot", login: "other-app[bot]" },
+						body: formatPreviewCommentBody({
+							workerName: "web",
+							previewName: "pr-42",
+							previewUrl: "https://pr-42.web.workers.dev",
+						}),
+					},
+				],
+				[
+					{
+						id: 7,
+						user: { type: "Bot", login: "github-actions[bot]" },
+						body: formatPreviewCommentBody({
+							workerName: "api",
+							previewName: "pr-42",
+							previewUrl: "https://pr-42.api.workers.dev",
+						}),
+					},
+				],
+			]),
+		);
+		octokit.rest.issues.updateComment
+			.mockRejectedValueOnce(
+				Object.assign(new Error("Forbidden"), { status: 403 }),
+			)
+			.mockResolvedValueOnce({});
 
 		await markPreviewCommentDeleted({
 			githubToken: "gh-token",
@@ -245,6 +313,7 @@ describe("github helpers", () => {
 			previewName: "pr-42",
 		});
 
+		expect(octokit.rest.issues.updateComment).toHaveBeenCalledTimes(2);
 		expect(octokit.rest.issues.updateComment).toHaveBeenCalledWith(
 			expect.objectContaining({
 				comment_id: 7,
@@ -254,36 +323,73 @@ describe("github helpers", () => {
 		expect(octokit.rest.issues.createComment).not.toHaveBeenCalled();
 	});
 
-	it("writes job summaries for preview, deploy, and cleanup", async () => {
-		await writePreviewSummary(
-			{
-				type: "preview",
-				worker_name: "api",
-				preview_id: "p1",
-				preview_name: "pr-42",
-				preview_slug: "pr-42",
-				preview_urls: ["https://pr-42.api.workers.dev"],
-				deployment_id: "d1",
-				deployment_urls: ["https://d1.api.workers.dev"],
-			},
-			"api",
-		);
-		await writeDeploySummary({
-			type: "deploy",
-			worker_name: "api",
-			version_id: "v1",
-			targets: ["https://api.workers.dev"],
-		});
-		await writePreviewDeletedSummary({
-			previewName: "pr-42",
-			workerName: "api",
-			alreadyDeleted: true,
+	it("sanitizes HTML comment markers and Markdown table cells", () => {
+		const body = formatPreviewCommentBody({
+			workerName: "api --> <b>x</b>|y`z",
+			previewName: "pr-42\n|injected",
+			previewUrl: "https://pr-42.api.workers.dev|bad",
+			dashboardUrl: "https://dash.cloudflare.com/a)b",
 		});
 
-		expect(core.summary.addRaw).toHaveBeenCalledTimes(3);
-		expect(core.summary.write).toHaveBeenCalledTimes(3);
-		expect(vi.mocked(core.summary.addRaw).mock.calls[2][0]).toContain(
-			"Already deleted",
+		const firstLine = body.split("\n")[0];
+		expect(firstLine).toBe(
+			"<!-- cf-action-preview worker=api-b-x-/b-y-z preview=pr-42-injected -->",
 		);
+		expect(body).toContain("``api --> <b>x</b>\\|y`z``");
+		expect(body).toContain("`pr-42 \\|injected`");
+		expect(body).toContain("https://pr-42.api.workers.dev\\|bad");
+		expect(body).toContain("[View Preview](https://dash.cloudflare.com/a%29b)");
+	});
+
+	it("writes job summaries only when GITHUB_STEP_SUMMARY is set", async () => {
+		const prevSummary = process.env.GITHUB_STEP_SUMMARY;
+		try {
+			delete process.env.GITHUB_STEP_SUMMARY;
+			await writeDeploySummary({
+				type: "deploy",
+				worker_name: "api",
+				version_id: "v1",
+			});
+			expect(core.summary.addRaw).not.toHaveBeenCalled();
+			expect(core.warning).not.toHaveBeenCalled();
+
+			process.env.GITHUB_STEP_SUMMARY = "/tmp/step-summary.md";
+			await writePreviewSummary(
+				{
+					type: "preview",
+					worker_name: "api",
+					preview_id: "p1",
+					preview_name: "pr-42",
+					preview_slug: "pr-42",
+					preview_urls: ["https://pr-42.api.workers.dev"],
+					deployment_id: "d1",
+					deployment_urls: ["https://d1.api.workers.dev"],
+				},
+				"api",
+			);
+			await writeDeploySummary({
+				type: "deploy",
+				worker_name: "api",
+				version_id: "v1",
+				targets: ["https://api.workers.dev"],
+			});
+			await writePreviewDeletedSummary({
+				previewName: "pr-42",
+				workerName: "api",
+				alreadyDeleted: true,
+			});
+
+			expect(core.summary.addRaw).toHaveBeenCalledTimes(3);
+			expect(core.summary.write).toHaveBeenCalledTimes(3);
+			expect(vi.mocked(core.summary.addRaw).mock.calls[2][0]).toContain(
+				"Already deleted",
+			);
+		} finally {
+			if (prevSummary === undefined) {
+				delete process.env.GITHUB_STEP_SUMMARY;
+			} else {
+				process.env.GITHUB_STEP_SUMMARY = prevSummary;
+			}
+		}
 	});
 });
