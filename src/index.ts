@@ -65,9 +65,9 @@ interface EventContext {
 		action?: string;
 		pull_request?: {
 			number?: number;
-			head?: { repo?: { full_name?: string } | null };
+			head?: { repo?: { id?: number; full_name?: string } | null };
 		};
-		repository?: { full_name?: string };
+		repository?: { id?: number; full_name?: string };
 	};
 }
 
@@ -118,8 +118,48 @@ export function truncateOutput(
 	const prefix = "[output truncated to fit GitHub Actions output limits]\n";
 	const prefixBytes = Buffer.byteLength(prefix, "utf8");
 	const tailBudget = Math.max(0, maxBytes - prefixBytes);
-	const tail = buf.subarray(buf.byteLength - tailBudget).toString("utf8");
+	let start = buf.byteLength - tailBudget;
+	// Advance past any UTF-8 continuation bytes (10xxxxxx) so we never split a
+	// multi-byte character into a 3-byte U+FFFD replacement character.
+	while (start < buf.byteLength && (buf[start] & 0xc0) === 0x80) {
+		start++;
+	}
+	const tail = buf.subarray(start).toString("utf8");
 	return { value: `${prefix}${tail}`, truncated: true };
+}
+
+export function validateCliValue(name: string, value: string): string {
+	if (!value) {
+		return "";
+	}
+	if (value.startsWith("-") || /[\s\x00-\x1f\x7f]/.test(value)) {
+		throw new Error(
+			`Invalid "${name}" input "${value}": must not start with "-" or contain whitespace or control characters.`,
+		);
+	}
+	return value;
+}
+
+function isForkPullRequest(ctx: EventContext): boolean {
+	const headRepoObj = ctx.payload.pull_request?.head?.repo;
+	const baseRepoObj = ctx.payload.repository;
+	if (headRepoObj === null) {
+		return true;
+	}
+	if (
+		typeof headRepoObj?.id === "number" &&
+		typeof baseRepoObj?.id === "number"
+	) {
+		return headRepoObj.id !== baseRepoObj.id;
+	}
+	if (headRepoObj?.full_name && baseRepoObj?.full_name) {
+		return (
+			headRepoObj.full_name.toLowerCase() !==
+			baseRepoObj.full_name.toLowerCase()
+		);
+	}
+	// Fail closed when repository identity cannot be confirmed on PR events.
+	return true;
 }
 
 export function resolveExecutionPlan(
@@ -127,16 +167,12 @@ export function resolveExecutionPlan(
 	ctx: EventContext,
 	env: NodeJS.ProcessEnv = process.env,
 ): ExecutionPlan {
+	const workerInput = validateCliValue("worker", inputs.worker);
+	const previewNameInput = validateCliValue("preview-name", inputs.previewName);
 	const isPr =
 		ctx.eventName === "pull_request" || ctx.eventName === "pull_request_target";
 	const prNumber = ctx.payload.pull_request?.number;
-	const headRepoObj = ctx.payload.pull_request?.head?.repo;
-	const headRepo = headRepoObj?.full_name;
-	const baseRepo = ctx.payload.repository?.full_name;
-	const isDeletedForkPr = isPr && headRepoObj === null;
-	const isForkPr =
-		isDeletedForkPr ||
-		(isPr && Boolean(headRepo) && Boolean(baseRepo) && headRepo !== baseRepo);
+	const isForkPr = isPr && isForkPullRequest(ctx);
 	const effectiveToken = inputs.apiToken || env.CLOUDFLARE_API_TOKEN || "";
 
 	if (inputs.command) {
@@ -147,38 +183,38 @@ export function resolveExecutionPlan(
 		const mode = classifyCommand(args);
 
 		if (
-			inputs.worker &&
+			workerInput &&
 			supportsWorkerFlag(args) &&
 			!hasFlag(args, ["--worker", "--script-name", "--worker-id"])
 		) {
-			args.push("--worker", inputs.worker);
+			args.push("--worker", workerInput);
 		}
 		if (
-			inputs.previewName &&
+			previewNameInput &&
 			mode === "preview-deploy" &&
 			!hasFlag(args, ["--preview-name"])
 		) {
-			args.push("--preview-name", inputs.previewName);
+			args.push("--preview-name", previewNameInput);
 		}
 		if (
-			inputs.previewName &&
+			previewNameInput &&
 			mode === "preview-delete" &&
 			!getPositionalAfter(args, 2)
 		) {
-			args.splice(2, 0, inputs.previewName);
+			args.splice(2, 0, previewNameInput);
 		}
 
 		const previewName =
 			mode === "preview-deploy"
 				? getFlagValue(args, ["--preview-name"]) ||
-					inputs.previewName ||
+					previewNameInput ||
 					undefined
 				: mode === "preview-delete"
-					? getPositionalAfter(args, 2) || inputs.previewName || undefined
+					? getPositionalAfter(args, 2) || previewNameInput || undefined
 					: undefined;
 		const worker =
 			getFlagValue(args, ["--worker", "--script-name", "--worker-id"]) ||
-			inputs.worker ||
+			workerInput ||
 			undefined;
 
 		return {
@@ -215,54 +251,54 @@ export function resolveExecutionPlan(
 
 	if (isPr && ctx.payload.action === "closed") {
 		const previewName =
-			inputs.previewName || (prNumber ? `pr-${prNumber}` : undefined);
+			previewNameInput || (prNumber ? `pr-${prNumber}` : undefined);
 		const args = ["previews", "delete"];
 		if (previewName) {
 			args.push(previewName);
 		}
 		args.push("--force");
-		if (inputs.worker) {
-			args.push("--worker", inputs.worker);
+		if (workerInput) {
+			args.push("--worker", workerInput);
 		}
 		return {
 			skip: false,
 			mode: "preview-delete",
 			args,
 			previewName,
-			worker: inputs.worker || undefined,
+			worker: workerInput || undefined,
 			isDryRun: false,
 		};
 	}
 
 	if (isPr) {
 		const previewName =
-			inputs.previewName || (prNumber ? `pr-${prNumber}` : undefined);
+			previewNameInput || (prNumber ? `pr-${prNumber}` : undefined);
 		const args = ["previews", "deploy"];
 		if (previewName) {
 			args.push("--preview-name", previewName);
 		}
-		if (inputs.worker) {
-			args.push("--worker", inputs.worker);
+		if (workerInput) {
+			args.push("--worker", workerInput);
 		}
 		return {
 			skip: false,
 			mode: "preview-deploy",
 			args,
 			previewName,
-			worker: inputs.worker || undefined,
+			worker: workerInput || undefined,
 			isDryRun: false,
 		};
 	}
 
 	const args = ["deploy"];
-	if (inputs.worker) {
-		args.push("--worker", inputs.worker);
+	if (workerInput) {
+		args.push("--worker", workerInput);
 	}
 	return {
 		skip: false,
 		mode: "deploy",
 		args,
-		worker: inputs.worker || undefined,
+		worker: workerInput || undefined,
 		isDryRun: false,
 	};
 }

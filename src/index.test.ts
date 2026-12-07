@@ -291,6 +291,89 @@ describe("resolveExecutionPlan", () => {
 			isDryRun: false,
 		});
 	});
+
+	it.each(["--help", "-f", "foo bar", "foo\nbar"])(
+		"rejects option-injection or whitespace values in worker and preview-name: %s",
+		(badValue) => {
+			expect(() =>
+				resolveExecutionPlan(
+					baseInputs({ worker: badValue }),
+					{ eventName: "push", payload: {} },
+					{},
+				),
+			).toThrow(/Invalid "worker" input/);
+			expect(() =>
+				resolveExecutionPlan(
+					baseInputs({ previewName: badValue }),
+					{
+						eventName: "pull_request",
+						payload: {
+							action: "opened",
+							pull_request: {
+								number: 1,
+								head: { repo: { full_name: "org/repo" } },
+							},
+							repository: { full_name: "org/repo" },
+						},
+					},
+					{},
+				),
+			).toThrow(/Invalid "preview-name" input/);
+		},
+	);
+
+	it("compares repo IDs, matches full_name case-insensitively, and fails closed when head.repo is missing on pull_request_target", () => {
+		// Different numeric repo IDs -> treated as fork even if full_name omitted
+		const byIdPlan = resolveExecutionPlan(
+			baseInputs({ apiToken: "" }),
+			{
+				eventName: "pull_request",
+				payload: {
+					action: "opened",
+					pull_request: { number: 3, head: { repo: { id: 2 } } },
+					repository: { id: 1 },
+				},
+			},
+			{},
+		);
+		expect(byIdPlan.skip).toBe(true);
+
+		// Case-insensitive full_name match -> same repo
+		const casePlan = resolveExecutionPlan(
+			baseInputs({ apiToken: "" }),
+			{
+				eventName: "pull_request",
+				payload: {
+					action: "opened",
+					pull_request: {
+						number: 4,
+						head: { repo: { full_name: "Org/Repo" } },
+					},
+					repository: { full_name: "org/repo" },
+				},
+			},
+			{},
+		);
+		expect(casePlan.skip).toBe(false);
+
+		// Missing head.repo on pull_request_target -> fails closed
+		const missingHeadRepoPlan = resolveExecutionPlan(
+			baseInputs({ apiToken: "cf-token" }),
+			{
+				eventName: "pull_request_target",
+				payload: {
+					action: "opened",
+					pull_request: { number: 5 },
+					repository: { full_name: "org/repo" },
+				},
+			},
+			{},
+		);
+		expect(missingHeadRepoPlan).toMatchObject({
+			skip: true,
+			severity: "warning",
+		});
+	});
 });
 
 describe("run()", () => {
@@ -646,7 +729,7 @@ describe("run()", () => {
 		);
 	});
 
-	it("truncates oversized command output to stay within GitHub Actions limits", async () => {
+	it("truncates oversized command output to stay within GitHub Actions limits without splitting UTF-8 chars", async () => {
 		const big = "a".repeat(MAX_COMMAND_OUTPUT_BYTES + 1024) + "END_MARKER";
 		const res = truncateOutput(big);
 		expect(res.truncated).toBe(true);
@@ -654,6 +737,13 @@ describe("run()", () => {
 			MAX_COMMAND_OUTPUT_BYTES,
 		);
 		expect(res.value.endsWith("END_MARKER")).toBe(true);
+
+		// Multi-byte UTF-8 boundary check (4-byte emoji repeated)
+		const multiByte = "🚀".repeat(50);
+		const mbRes = truncateOutput(multiByte, 75);
+		expect(mbRes.truncated).toBe(true);
+		expect(Buffer.byteLength(mbRes.value, "utf8")).toBeLessThanOrEqual(75);
+		expect(mbRes.value).not.toContain("\uFFFD");
 
 		vi.mocked(cf.runCf).mockResolvedValue({
 			exitCode: 0,

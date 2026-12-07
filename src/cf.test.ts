@@ -18,6 +18,7 @@ vi.mock("@actions/core", { spy: true });
 vi.mock("@actions/exec", { spy: true });
 import {
 	assertNoLegacyWranglerOnly,
+	buildCfExecEnv,
 	buildNpmInstallEnv,
 	cfCacheDirName,
 	classifyCommand,
@@ -33,6 +34,7 @@ import {
 	readOutputEntries,
 	resolveCfBin,
 	resolveLocalCfBin,
+	resolveNodeBin,
 	resolveWorkerFromConfig,
 	runCf,
 	splitArgs,
@@ -309,26 +311,75 @@ describe("packageSpecForVersion & npm install hardening", () => {
 		expect(() => packageSpecForVersion(badSpec)).toThrow(/Invalid cf-version/);
 	});
 
-	it("scrubs Cloudflare, GitHub, and Worker secrets from npm install env", () => {
+	it("scrubs Cloudflare, GitHub, runner, npm, INPUT_*, and Worker secrets from npm install env case-insensitively", () => {
 		const npmEnv = buildNpmInstallEnv(
 			{
 				PATH: "/usr/bin",
 				CLOUDFLARE_API_TOKEN: "cf-tok",
 				CLOUDFLARE_ACCOUNT_ID: "acct-1",
+				cloudflare_api_key: "legacy-key",
 				GITHUB_TOKEN: "gh-tok",
+				GH_TOKEN: "gh-cli-tok",
+				ACTIONS_RUNTIME_TOKEN: "runtime-tok",
+				ACTIONS_ID_TOKEN_REQUEST_TOKEN: "oidc-tok",
+				NPM_TOKEN: "npm-tok",
+				NODE_AUTH_TOKEN: "node-auth-tok",
 				"INPUT_API-TOKEN": "cf-tok",
-				"INPUT_GITHUB-TOKEN": "gh-tok",
-				MY_SECRET: "top-secret",
+				"input_github-token": "gh-tok",
+				INPUT_CUSTOM: "custom",
+				my_secret: "top-secret",
 			},
 			["MY_SECRET"],
 		);
-		expect(npmEnv.PATH).toBe("/usr/bin");
-		expect(npmEnv.CLOUDFLARE_API_TOKEN).toBeUndefined();
-		expect(npmEnv.CLOUDFLARE_ACCOUNT_ID).toBeUndefined();
-		expect(npmEnv.GITHUB_TOKEN).toBeUndefined();
-		expect(npmEnv["INPUT_API-TOKEN"]).toBeUndefined();
-		expect(npmEnv["INPUT_GITHUB-TOKEN"]).toBeUndefined();
-		expect(npmEnv.MY_SECRET).toBeUndefined();
+		expect(npmEnv).toEqual({ PATH: "/usr/bin" });
+	});
+
+	it("strips INPUT_* tokens from cf exec env without stripping explicit Cloudflare credentials", () => {
+		const cfEnv = buildCfExecEnv(
+			{
+				PATH: "/usr/bin",
+				"INPUT_GITHUB-TOKEN": "gh-tok",
+				"input_api-token": "in-cf-tok",
+				"INPUT_ACCOUNT-ID": "in-acct",
+				INPUT_SECRETS: "MY_SECRET",
+				MY_SECRET: "val",
+			},
+			{
+				apiToken: "cf-tok",
+				accountId: "acct-1",
+				outputFile: "/tmp/out.ndjson",
+				disableDelegation: true,
+			},
+		);
+		expect(cfEnv["INPUT_GITHUB-TOKEN"]).toBeUndefined();
+		expect(cfEnv["input_api-token"]).toBeUndefined();
+		expect(cfEnv["INPUT_ACCOUNT-ID"]).toBeUndefined();
+		expect(cfEnv.INPUT_SECRETS).toBeUndefined();
+		expect(cfEnv.CLOUDFLARE_API_TOKEN).toBe("cf-tok");
+		expect(cfEnv.CLOUDFLARE_ACCOUNT_ID).toBe("acct-1");
+		expect(cfEnv.CF_OUTPUT_FILE_PATH).toBe("/tmp/out.ndjson");
+		expect(cfEnv.WRANGLER_OUTPUT_FILE_PATH).toBe("/tmp/out.ndjson");
+		expect(cfEnv.CF_DELEGATION).toBe("1");
+		expect(cfEnv.MY_SECRET).toBe("val");
+	});
+
+	it("prefers executable node on PATH and falls back to process.execPath", () => {
+		const binDir = makeTempDir("cf-node-path-");
+		const fakeNode = path.join(
+			binDir,
+			process.platform === "win32" ? "node.exe" : "node",
+		);
+		writeFileSync(fakeNode, "#!/bin/sh\nexit 0\n");
+		if (process.platform !== "win32") {
+			chmodSync(fakeNode, 0o755);
+		}
+
+		const delimiter = process.platform === "win32" ? ";" : ":";
+		// Leading empty and relative entries are ignored; absolute binDir wins.
+		expect(resolveNodeBin({ PATH: `${delimiter}.${delimiter}${binDir}` })).toBe(
+			fakeNode,
+		);
+		expect(resolveNodeBin({ PATH: "" })).toBe(process.execPath);
 	});
 
 	it("passes -- separator, scrubbed env, and log group to npm install and uses ephemeral dir without RUNNER_TEMP", async () => {
@@ -420,12 +471,32 @@ describe("readOutputEntries & isPreviewNotFound", () => {
 		).toEqual([{ type: "preview", preview_id: "p1", preview_name: "pr-1" }]);
 	});
 
-	it("identifies preview-not-found errors accurately", () => {
+	it("identifies preview-not-found errors accurately without false positives", () => {
 		expect(isPreviewNotFound("", "API error (404): Preview not found")).toBe(
 			true,
 		);
+		expect(isPreviewNotFound("", "Error 404: Preview not found")).toBe(true);
+		expect(isPreviewNotFound("", 'Preview "pr-42" does not exist')).toBe(true);
 		expect(isPreviewNotFound("", "code 10007: does not exist")).toBe(true);
 		expect(isPreviewNotFound("", "500 Internal Server Error")).toBe(false);
+		expect(
+			isPreviewNotFound(
+				"",
+				"500 Internal Server Error (request 550e8400-e29b-404-a716-446655440000)",
+			),
+		).toBe(false);
+		expect(
+			isPreviewNotFound(
+				"",
+				"Error [ERR_MODULE_NOT_FOUND]: Cannot find package 'cf'",
+			),
+		).toBe(false);
+		expect(
+			isPreviewNotFound(
+				"",
+				"Error: ENOENT: no such file or directory, open 'cloudflare.config.ts'",
+			),
+		).toBe(false);
 	});
 });
 
@@ -451,6 +522,7 @@ writeFileSync(${JSON.stringify(captureFile)}, JSON.stringify({
 	args,
 	token: process.env.CLOUDFLARE_API_TOKEN,
 	accountId: process.env.CLOUDFLARE_ACCOUNT_ID,
+	inputGithubToken: process.env["INPUT_GITHUB-TOKEN"] ?? null,
 	cfOutput: process.env.CF_OUTPUT_FILE_PATH,
 	wranglerOutput: process.env.WRANGLER_OUTPUT_FILE_PATH,
 	delegation: process.env.CF_DELEGATION ?? null,
@@ -470,6 +542,9 @@ console.log("deployed ok");
 `,
 		);
 
+		const sigIntBefore = process.listenerCount("SIGINT");
+		const sigTermBefore = process.listenerCount("SIGTERM");
+
 		const result = await runCf({
 			args: ["deploy"],
 			cwd: dir,
@@ -479,9 +554,13 @@ console.log("deployed ok");
 				RUNNER_TEMP: tempRoot,
 				CLOUDFLARE_API_TOKEN: "env-token",
 				CLOUDFLARE_ACCOUNT_ID: "env-account",
+				"INPUT_GITHUB-TOKEN": "gh-secret-should-be-stripped",
 				MY_SECRET: "super-secret",
 			},
 		});
+
+		expect(process.listenerCount("SIGINT")).toBe(sigIntBefore);
+		expect(process.listenerCount("SIGTERM")).toBe(sigTermBefore);
 
 		expect(result.exitCode).toBe(0);
 		expect(result.stdout).toContain("deployed ok");
@@ -497,6 +576,7 @@ console.log("deployed ok");
 		const captured = JSON.parse(readFileSync(captureFile, "utf8")) as {
 			token: string;
 			accountId: string;
+			inputGithubToken: string | null;
 			cfOutput: string;
 			wranglerOutput: string;
 			delegation: string | null;
@@ -505,6 +585,7 @@ console.log("deployed ok");
 		};
 		expect(captured.token).toBe("env-token");
 		expect(captured.accountId).toBe("env-account");
+		expect(captured.inputGithubToken).toBeNull();
 		expect(captured.cfOutput).toBe(captured.wranglerOutput);
 		expect(captured.delegation).toBeNull();
 		expect(captured.secretsContent).toEqual({ MY_SECRET: "super-secret" });

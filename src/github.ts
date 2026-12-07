@@ -36,17 +36,40 @@ function formatInlineCode(value: string): string {
 	return `${fence}${padded}${fence}`;
 }
 
+function isHttpUrl(url: string): boolean {
+	try {
+		const parsed = new URL(url.trim());
+		return parsed.protocol === "https:" || parsed.protocol === "http:";
+	} catch {
+		return false;
+	}
+}
+
+function escapeMarkdownLinkChars(value: string): string {
+	return escapeMarkdownCell(value)
+		.replace(/\[/g, "\\[")
+		.replace(/\]/g, "\\]")
+		.replace(/!/g, "\\!");
+}
+
 function formatSafeUrl(url: string): string {
-	return escapeMarkdownCell(url.trim());
+	const trimmed = url.trim();
+	if (!isHttpUrl(trimmed)) {
+		return formatInlineCode(trimmed);
+	}
+	return escapeMarkdownLinkChars(trimmed);
 }
 
 function formatMarkdownLink(label: string, url: string): string {
-	const safeUrl = url
-		.trim()
+	const trimmed = url.trim();
+	if (!isHttpUrl(trimmed)) {
+		return escapeMarkdownLinkChars(label);
+	}
+	const safeUrl = trimmed
 		.replace(/\(/g, "%28")
 		.replace(/\)/g, "%29")
 		.replace(/[\s<>]/g, encodeURIComponent);
-	return `[${escapeMarkdownCell(label)}](${safeUrl})`;
+	return `[${escapeMarkdownLinkChars(label)}](${safeUrl})`;
 }
 
 export function buildPreviewEnvironmentName(
@@ -88,6 +111,32 @@ function getHttpStatus(error: unknown): number | undefined {
 		}
 	}
 	return undefined;
+}
+
+function isRateLimitError(error: unknown): boolean {
+	if (!error || typeof error !== "object") {
+		return false;
+	}
+	const headers = (
+		error as { response?: { headers?: Record<string, unknown> } }
+	).response?.headers;
+	if (headers && typeof headers === "object") {
+		for (const [key, value] of Object.entries(headers)) {
+			const lower = key.toLowerCase();
+			if (lower === "x-ratelimit-remaining" && String(value) === "0") {
+				return true;
+			}
+			if (lower === "retry-after" && value !== undefined && value !== "") {
+				return true;
+			}
+		}
+	}
+	const message = error instanceof Error ? error.message : String(error);
+	return /rate\s*limit|secondary\s+rate|abuse\s+detection/i.test(message);
+}
+
+function isPermissionDeniedError(error: unknown): boolean {
+	return getHttpStatus(error) === 403 && !isRateLimitError(error);
 }
 
 function getDeployRef(): string {
@@ -166,13 +215,19 @@ export async function createGitHubDeployment(params: {
 			deployment_id: deployment.data.id,
 			state: "success",
 			environment: params.environment,
-			environment_url: params.environmentUrl,
-			log_url: params.logUrl,
+			environment_url:
+				params.environmentUrl && isHttpUrl(params.environmentUrl)
+					? params.environmentUrl.trim()
+					: undefined,
+			log_url:
+				params.logUrl && isHttpUrl(params.logUrl)
+					? params.logUrl.trim()
+					: undefined,
 			description: params.description,
 			auto_inactive: true,
 		});
 	} catch (error) {
-		if (getHttpStatus(error) === 403) {
+		if (isPermissionDeniedError(error)) {
 			core.info(
 				`Skipping GitHub Deployment for "${params.environment}": token lacks deployments: write permission.`,
 			);
@@ -200,6 +255,7 @@ export async function deactivatePreviewDeployments(params: {
 	const { owner, repo } = github.context.repo;
 
 	try {
+		let reachedInactive = false;
 		for await (const { data: deployments } of octokit.paginate.iterator(
 			octokit.rest.repos.listDeployments,
 			{
@@ -210,6 +266,19 @@ export async function deactivatePreviewDeployments(params: {
 			},
 		)) {
 			for (const deployment of deployments) {
+				const { data: statuses } =
+					await octokit.rest.repos.listDeploymentStatuses({
+						owner,
+						repo,
+						deployment_id: deployment.id,
+						per_page: 1,
+					});
+				if (statuses[0]?.state === "inactive") {
+					// listDeployments returns newest-first and auto_inactive marks prior
+					// deployments inactive on each new deploy, so older ones are done.
+					reachedInactive = true;
+					break;
+				}
 				await octokit.rest.repos.createDeploymentStatus({
 					owner,
 					repo,
@@ -218,9 +287,12 @@ export async function deactivatePreviewDeployments(params: {
 					description: "Cloudflare Worker Preview deleted",
 				});
 			}
+			if (reachedInactive) {
+				break;
+			}
 		}
 	} catch (error) {
-		if (getHttpStatus(error) === 403) {
+		if (isPermissionDeniedError(error)) {
 			core.info(
 				`Skipping GitHub Deployment deactivation for "${environment}": token lacks deployments: write permission.`,
 			);
@@ -328,7 +400,7 @@ export async function upsertPreviewComment(params: {
 			});
 		}
 	} catch (error) {
-		if (getHttpStatus(error) === 403) {
+		if (isPermissionDeniedError(error)) {
 			core.info(
 				"Skipping PR preview comment: token lacks pull-requests: write permission.",
 			);
@@ -401,7 +473,7 @@ export async function markPreviewCommentDeleted(params: {
 					body,
 				});
 			} catch (error) {
-				if (getHttpStatus(error) === 403) {
+				if (isPermissionDeniedError(error)) {
 					core.info(
 						`Skipping PR preview comment cleanup for comment ${comment.id}: token cannot edit this comment.`,
 					);
@@ -411,7 +483,7 @@ export async function markPreviewCommentDeleted(params: {
 			}
 		}
 	} catch (error) {
-		if (getHttpStatus(error) === 403) {
+		if (isPermissionDeniedError(error)) {
 			core.info(
 				"Skipping PR preview comment cleanup: token lacks pull-requests: write permission.",
 			);

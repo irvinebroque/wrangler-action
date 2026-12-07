@@ -1,11 +1,14 @@
 import { createHash, randomUUID } from "node:crypto";
 import {
+	accessSync,
+	constants as fsConstants,
 	existsSync,
 	mkdirSync,
 	mkdtempSync,
 	readFileSync,
 	renameSync,
 	rmSync,
+	statSync,
 	writeFileSync,
 } from "node:fs";
 import os from "node:os";
@@ -439,12 +442,18 @@ export function cfCacheDirName(spec: string): string {
 }
 
 const SENSITIVE_NPM_ENV_KEYS = new Set([
-	"CLOUDFLARE_API_TOKEN",
-	"CLOUDFLARE_ACCOUNT_ID",
 	"GITHUB_TOKEN",
+	"GH_TOKEN",
+	"ACTIONS_RUNTIME_TOKEN",
+	"ACTIONS_ID_TOKEN_REQUEST_TOKEN",
+	"NPM_TOKEN",
+	"NODE_AUTH_TOKEN",
+]);
+
+const CF_STRIPPED_ENV_KEYS = new Set([
+	"INPUT_GITHUB-TOKEN",
 	"INPUT_API-TOKEN",
 	"INPUT_ACCOUNT-ID",
-	"INPUT_GITHUB-TOKEN",
 	"INPUT_SECRETS",
 ]);
 
@@ -452,14 +461,102 @@ export function buildNpmInstallEnv(
 	env: NodeJS.ProcessEnv,
 	secretNames: string[] = [],
 ): Record<string, string> {
-	const blocked = new Set([...SENSITIVE_NPM_ENV_KEYS, ...secretNames]);
+	const blocked = new Set([
+		...SENSITIVE_NPM_ENV_KEYS,
+		...secretNames.map((name) => name.toUpperCase()),
+	]);
 	const result: Record<string, string> = {};
 	for (const [key, value] of Object.entries(env)) {
-		if (value !== undefined && !blocked.has(key)) {
-			result[key] = value;
+		if (value === undefined) {
+			continue;
 		}
+		const upper = key.toUpperCase();
+		if (
+			upper.startsWith("INPUT_") ||
+			upper.startsWith("CLOUDFLARE_") ||
+			blocked.has(upper)
+		) {
+			continue;
+		}
+		result[key] = value;
 	}
 	return result;
+}
+
+export function buildCfExecEnv(
+	env: NodeJS.ProcessEnv,
+	overrides: {
+		apiToken?: string;
+		accountId?: string;
+		outputFile: string;
+		disableDelegation?: boolean;
+	},
+): Record<string, string> {
+	const result: Record<string, string> = {};
+	for (const [key, value] of Object.entries(env)) {
+		if (value === undefined) {
+			continue;
+		}
+		if (CF_STRIPPED_ENV_KEYS.has(key.toUpperCase())) {
+			continue;
+		}
+		result[key] = value;
+	}
+	if (overrides.apiToken) {
+		result.CLOUDFLARE_API_TOKEN = overrides.apiToken;
+	}
+	if (overrides.accountId) {
+		result.CLOUDFLARE_ACCOUNT_ID = overrides.accountId;
+	}
+	result.CF_OUTPUT_FILE_PATH = overrides.outputFile;
+	result.WRANGLER_OUTPUT_FILE_PATH = overrides.outputFile;
+	if (overrides.disableDelegation) {
+		result.CF_DELEGATION = "1";
+	}
+	return result;
+}
+
+function getPathEnvValue(env: NodeJS.ProcessEnv): string {
+	for (const [key, value] of Object.entries(env)) {
+		if (key.toUpperCase() === "PATH" && value) {
+			return value;
+		}
+	}
+	return "";
+}
+
+export function resolveNodeBin(
+	env: NodeJS.ProcessEnv = process.env,
+	platform: NodeJS.Platform = process.platform,
+): string {
+	const pathValue = getPathEnvValue(env);
+	const delimiter = platform === "win32" ? ";" : ":";
+	const pathApi = platform === "win32" ? path.win32 : path.posix;
+	const binaryName = platform === "win32" ? "node.exe" : "node";
+
+	for (const rawEntry of pathValue.split(delimiter)) {
+		const dir =
+			platform === "win32"
+				? rawEntry.trim().replace(/^"+|"+$/g, "")
+				: rawEntry.trim();
+		if (!dir || !pathApi.isAbsolute(dir)) {
+			continue;
+		}
+		const candidate = pathApi.join(dir, binaryName);
+		try {
+			if (!statSync(candidate).isFile()) {
+				continue;
+			}
+			if (platform !== "win32") {
+				accessSync(candidate, fsConstants.X_OK);
+			}
+			return candidate;
+		} catch {
+			// Not present or not executable; try next PATH entry.
+		}
+	}
+
+	return process.execPath;
 }
 
 async function installCfIntoDir(
@@ -642,17 +739,27 @@ export function readOutputEntries(
 
 export function isPreviewNotFound(stdout: string, stderr: string): boolean {
 	const combined = `${stdout}\n${stderr}`;
-	return /\b404\b|not\s+found|does\s+not\s+exist|\b10007\b/i.test(combined);
-}
-
-function toExecEnv(env: NodeJS.ProcessEnv): Record<string, string> {
-	const result: Record<string, string> = {};
-	for (const [key, value] of Object.entries(env)) {
-		if (value !== undefined) {
-			result[key] = value;
-		}
+	if (
+		/\bERR_MODULE_NOT_FOUND\b|\bENOENT\b|Cannot\s+find\s+(?:module|package)\b/i.test(
+			combined,
+		)
+	) {
+		return false;
 	}
-	return result;
+	return (
+		/preview[\s\S]{0,80}\b(?:not\s+found|does\s+not\s+exist)\b/i.test(
+			combined,
+		) ||
+		/\b(?:not\s+found|does\s+not\s+exist)\b[\s\S]{0,80}preview/i.test(
+			combined,
+		) ||
+		/(?:\b(?:http|status|api\s+error|error)\s*[:(]?\s*404(?![0-9a-f-])|\(\s*404\s*\))/i.test(
+			combined,
+		) ||
+		/(?:\b(?:code|error)\s*[:=#]?\s*10007(?![0-9a-f-])|\[\s*code\s*:\s*10007\s*\]|\(\s*10007\s*\))/i.test(
+			combined,
+		)
+	);
 }
 
 /**
@@ -685,9 +792,10 @@ export async function resolveWorkerFromConfig(options: {
 		probeEnv.CF_DELEGATION = "1";
 	}
 
+	const nodeBin = resolveNodeBin(options.env);
 	let stdout = "";
 	let stderr = "";
-	const exitCode = await exec.exec(process.execPath, probeArgs, {
+	const exitCode = await exec.exec(nodeBin, probeArgs, {
 		cwd: options.cwd,
 		env: probeEnv,
 		ignoreReturnCode: true,
@@ -754,6 +862,29 @@ export async function runCf(options: RunCfOptions): Promise<CfResult> {
 	let secretsFile: string | undefined;
 	let cleanupCliDir: string | undefined;
 
+	const cleanupTempFiles = () => {
+		rmSync(outputFile, { force: true });
+		if (secretsFile) {
+			rmSync(secretsFile, { force: true });
+		}
+		if (cleanupCliDir) {
+			rmSync(cleanupCliDir, { recursive: true, force: true });
+		}
+	};
+
+	const onSignal = (signal: NodeJS.Signals) => {
+		cleanupTempFiles();
+		process.off("SIGINT", onSignal);
+		process.off("SIGTERM", onSignal);
+		if (process.platform === "win32") {
+			process.exit(signal === "SIGINT" ? 130 : 143);
+		}
+		process.kill(process.pid, signal);
+	};
+
+	process.on("SIGINT", onSignal);
+	process.on("SIGTERM", onSignal);
+
 	try {
 		// Resolve (and if needed, npm-install) cf before writing any secrets file
 		// to disk so package lifecycle scripts never see secrets on disk or in env.
@@ -798,22 +929,17 @@ export async function runCf(options: RunCfOptions): Promise<CfResult> {
 			insertArgsBeforeDoubleDash(args, ["--secrets-file", secretsFile]);
 		}
 
-		const execEnv = toExecEnv(baseEnv);
-		if (options.apiToken) {
-			execEnv.CLOUDFLARE_API_TOKEN = options.apiToken;
-		}
-		if (options.accountId) {
-			execEnv.CLOUDFLARE_ACCOUNT_ID = options.accountId;
-		}
-		execEnv.CF_OUTPUT_FILE_PATH = outputFile;
-		execEnv.WRANGLER_OUTPUT_FILE_PATH = outputFile;
-		if (disableDelegation) {
-			execEnv.CF_DELEGATION = "1";
-		}
+		const execEnv = buildCfExecEnv(baseEnv, {
+			apiToken: options.apiToken,
+			accountId: options.accountId,
+			outputFile,
+			disableDelegation,
+		});
 
+		const nodeBin = resolveNodeBin(baseEnv);
 		let stdout = "";
 		let stderr = "";
-		const exitCode = await exec.exec(process.execPath, [binPath, ...args], {
+		const exitCode = await exec.exec(nodeBin, [binPath, ...args], {
 			cwd: options.cwd,
 			env: execEnv,
 			ignoreReturnCode: true,
@@ -839,12 +965,8 @@ export async function runCf(options: RunCfOptions): Promise<CfResult> {
 		const entries = readOutputEntries(outputFile, stdout);
 		return { exitCode, stdout, stderr, entries, resolvedWorker };
 	} finally {
-		rmSync(outputFile, { force: true });
-		if (secretsFile) {
-			rmSync(secretsFile, { force: true });
-		}
-		if (cleanupCliDir) {
-			rmSync(cleanupCliDir, { recursive: true, force: true });
-		}
+		process.off("SIGINT", onSignal);
+		process.off("SIGTERM", onSignal);
+		cleanupTempFiles();
 	}
 }

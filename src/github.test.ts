@@ -50,6 +50,7 @@ function makeMockOctokit() {
 				createDeployment: vi.fn(),
 				createDeploymentStatus: vi.fn(),
 				listDeployments: vi.fn(),
+				listDeploymentStatuses: vi.fn(),
 			},
 			issues: {
 				listComments: vi.fn(),
@@ -142,8 +143,8 @@ describe("github helpers", () => {
 		);
 	});
 
-	it("handles 403 gracefully when creating a GitHub Deployment", async () => {
-		octokit.rest.repos.createDeployment.mockRejectedValue(
+	it("handles 403 permission errors gracefully but warns on 403 rate limits", async () => {
+		octokit.rest.repos.createDeployment.mockRejectedValueOnce(
 			Object.assign(new Error("Resource not accessible by integration"), {
 				status: 403,
 			}),
@@ -162,6 +163,51 @@ describe("github helpers", () => {
 			expect.stringContaining("deployments: write"),
 		);
 		expect(core.warning).not.toHaveBeenCalled();
+
+		vi.clearAllMocks();
+		octokit.rest.repos.createDeployment.mockRejectedValueOnce(
+			Object.assign(new Error("API rate limit exceeded"), {
+				status: 403,
+				response: { headers: { "x-ratelimit-remaining": "0" } },
+			}),
+		);
+
+		await createGitHubDeployment({
+			githubToken: "gh-token",
+			environment: "production",
+			isProduction: true,
+			description: "Cloudflare Worker",
+		});
+
+		expect(core.warning).toHaveBeenCalledWith(
+			expect.stringContaining("API rate limit exceeded"),
+		);
+		expect(core.info).not.toHaveBeenCalled();
+	});
+
+	it("omits non-HTTP URLs when creating a GitHub Deployment status", async () => {
+		octokit.rest.repos.createDeployment.mockResolvedValue({
+			status: 201,
+			data: { id: 101 },
+		});
+		octokit.rest.repos.createDeploymentStatus.mockResolvedValue({});
+
+		await createGitHubDeployment({
+			githubToken: "gh-token",
+			environment: "production",
+			isProduction: true,
+			description: "Cloudflare Worker",
+			environmentUrl: "javascript:alert(1)",
+			logUrl: "ftp://example.com/log",
+		});
+
+		expect(octokit.rest.repos.createDeploymentStatus).toHaveBeenCalledWith(
+			expect.objectContaining({
+				deployment_id: 101,
+				environment_url: undefined,
+				log_url: undefined,
+			}),
+		);
 	});
 
 	it("scopes deployment environment names per worker when worker is specified", () => {
@@ -173,10 +219,14 @@ describe("github helpers", () => {
 		expect(buildProductionEnvironmentName("api")).toBe("production/api");
 	});
 
-	it("deactivates paginated preview deployments on PR close with worker scoping", async () => {
+	it("deactivates active preview deployments across pages and stops at already-inactive deployments", async () => {
 		octokit.paginate.iterator.mockReturnValueOnce(
-			asyncPages([[{ id: 10 }], [{ id: 11 }]]),
+			asyncPages([[{ id: 10 }], [{ id: 11 }, { id: 12 }, { id: 13 }]]),
 		);
+		octokit.rest.repos.listDeploymentStatuses
+			.mockResolvedValueOnce({ data: [{ state: "success" }] })
+			.mockResolvedValueOnce({ data: [{ state: "success" }] })
+			.mockResolvedValueOnce({ data: [{ state: "inactive" }] });
 		octokit.rest.repos.createDeploymentStatus.mockResolvedValue({});
 
 		await deactivatePreviewDeployments({
@@ -192,6 +242,7 @@ describe("github helpers", () => {
 				per_page: 100,
 			}),
 		);
+		expect(octokit.rest.repos.listDeploymentStatuses).toHaveBeenCalledTimes(3);
 		expect(octokit.rest.repos.createDeploymentStatus).toHaveBeenCalledTimes(2);
 		expect(octokit.rest.repos.createDeploymentStatus).toHaveBeenCalledWith(
 			expect.objectContaining({ deployment_id: 10, state: "inactive" }),
@@ -323,11 +374,12 @@ describe("github helpers", () => {
 		expect(octokit.rest.issues.createComment).not.toHaveBeenCalled();
 	});
 
-	it("sanitizes HTML comment markers and Markdown table cells", () => {
+	it("sanitizes HTML comment markers, Markdown table cells, and non-HTTP URLs", () => {
 		const body = formatPreviewCommentBody({
 			workerName: "api --> <b>x</b>|y`z",
 			previewName: "pr-42\n|injected",
-			previewUrl: "https://pr-42.api.workers.dev|bad",
+			previewUrl: "https://pr-42.api.workers.dev/a|b[c]!d",
+			deploymentUrl: "javascript:alert(1)",
 			dashboardUrl: "https://dash.cloudflare.com/a)b",
 		});
 
@@ -337,8 +389,16 @@ describe("github helpers", () => {
 		);
 		expect(body).toContain("``api --> <b>x</b>\\|y`z``");
 		expect(body).toContain("`pr-42 \\|injected`");
-		expect(body).toContain("https://pr-42.api.workers.dev\\|bad");
+		expect(body).toContain("https://pr-42.api.workers.dev/a\\|b\\[c\\]\\!d");
+		expect(body).toContain("`javascript:alert(1)`");
 		expect(body).toContain("[View Preview](https://dash.cloudflare.com/a%29b)");
+
+		const badDashboard = formatPreviewCommentBody({
+			previewName: "pr-42",
+			dashboardUrl: "javascript:alert(1)",
+		});
+		expect(badDashboard).not.toContain("](javascript:");
+		expect(badDashboard).toContain("| **Dashboard** | View Preview |");
 	});
 
 	it("writes job summaries only when GITHUB_STEP_SUMMARY is set", async () => {
