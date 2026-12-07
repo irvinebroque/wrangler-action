@@ -1,24 +1,31 @@
 name: cf-action Self Testing
 
 on:
+  push:
+    branches:
+      - main
   pull_request:
     branches:
       - main
 
 permissions:
   contents: read
-  deployments: write
-  pull-requests: write
 
 jobs:
   test:
     runs-on: ubuntu-latest
+    timeout-minutes: 15
+    concurrency:
+      group: ci-test-${{ github.ref }}
+      cancel-in-progress: ${{ github.ref != 'refs/heads/main' }}
     steps:
       - name: Checkout Repo
-        uses: actions/checkout@v5
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
 
       - name: Setup Node.js
-        uses: actions/setup-node@v5
+        uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
         with:
           node-version: "24"
           cache: "npm"
@@ -51,14 +58,16 @@ jobs:
           github-token: ""
 
       - name: Verify dry-run outputs
+        env:
+          WORKER_NAME: ${{ steps.dry-run-local.outputs.worker-name }}
         run: |
-          test "${{ steps.dry-run-local.outputs.worker-name }}" = "cf-action-test-worker"
+          test "$WORKER_NAME" = "cf-action-test-worker"
 
       - name: Dry-run deploy with explicit cf-version and secrets
         uses: ./
         with:
           working-directory: ./src/test/fixtures/worker
-          cf-version: latest
+          cf-version: 1.0.0-rc.9
           command: deploy --dry-run
           secrets: |
             SECRET1
@@ -68,8 +77,41 @@ jobs:
           SECRET1: dry-run-secret-1
           SECRET2: dry-run-secret-2
 
+  preview-e2e:
+    needs: test
+    if: github.event_name == 'pull_request' && vars.WORKERS_PREVIEWS_LIVE == 'true' && github.event.pull_request.head.repo.full_name == github.repository
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    concurrency:
+      group: ci-preview-e2e-${{ github.ref }}
+      cancel-in-progress: false
+    permissions:
+      contents: read
+      deployments: write
+      pull-requests: write
+    steps:
+      - name: Checkout Repo
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Setup Node.js
+        uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: "24"
+          cache: "npm"
+
+      - name: Install dependencies
+        run: npm ci
+
+      - name: Build Action
+        run: npm run build
+
+      - name: Install Fixture Dependencies
+        run: npm ci
+        working-directory: ./src/test/fixtures/worker
+
       - name: Deploy Workers Preview
-        if: vars.WORKERS_PREVIEWS_LIVE == 'true' && github.event.pull_request.head.repo.full_name == github.repository
         id: preview
         uses: ./
         with:
@@ -85,13 +127,14 @@ jobs:
           SECRET2: ${{ secrets.SECRET2 }}
 
       - name: Health Check Workers Preview
-        if: vars.WORKERS_PREVIEWS_LIVE == 'true' && github.event.pull_request.head.repo.full_name == github.repository
+        env:
+          PREVIEW_URL: ${{ steps.preview.outputs.preview-url }}
         run: |
-          node .github/workflows/previewHealthCheck.ts "${{ steps.preview.outputs.preview-url }}"
-          node .github/workflows/previewHealthCheck.ts "${{ steps.preview.outputs.preview-url }}" /secret-health-check
+          node .github/workflows/previewHealthCheck.ts "$PREVIEW_URL"
+          node .github/workflows/previewHealthCheck.ts "$PREVIEW_URL" /secret-health-check
 
       - name: Clean Up Workers Preview
-        if: always() && vars.WORKERS_PREVIEWS_LIVE == 'true' && github.event.pull_request.head.repo.full_name == github.repository && steps.preview.outcome == 'success'
+        if: always() && steps.preview.outcome == 'success'
         uses: ./
         with:
           working-directory: ./src/test/fixtures/worker
