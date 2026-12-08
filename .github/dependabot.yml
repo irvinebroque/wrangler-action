@@ -30,3 +30,13 @@ updates:
       fixture-dependencies:
         patterns:
           - "*"
+  - package-ecosystem: "pip"
+    directory: "/.github/semgrep"
+    schedule:
+      interval: "weekly"
+    cooldown:
+      default-days: 7
+    groups:
+      semgrep:
+        patterns:
+          - "*"

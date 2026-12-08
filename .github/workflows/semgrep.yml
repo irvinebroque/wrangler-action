@@ -28,9 +28,9 @@ jobs:
         uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
           path: ~/.local
-          key: semgrep-1.160.0-${{ runner.os }}-${{ runner.arch }}-py${{ steps.python-version.outputs.version }}
+          key: semgrep-${{ runner.os }}-${{ runner.arch }}-py${{ steps.python-version.outputs.version }}-${{ hashFiles('.github/semgrep/requirements.txt') }}
       - if: steps.cache-semgrep.outputs.cache-hit != 'true'
-        run: pip install --user semgrep==1.160.0
+        run: pip install --user --require-hashes -r .github/semgrep/requirements.txt
       - run: echo "$HOME/.local/bin" >> "$GITHUB_PATH"
       - run: >-
           semgrep scan
@@ -38,5 +38,6 @@ jobs:
           --config p/javascript
           --config p/github-actions
           --config p/secrets
+          --error
           --metrics=off
           --disable-version-check
