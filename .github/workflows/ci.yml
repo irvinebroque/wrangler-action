@@ -12,12 +12,12 @@ on:
 
 permissions:
   contents: read
+cache-mode: none
 
 jobs:
   lint-workflows:
     runs-on: ubuntu-latest
     timeout-minutes: 10
-    cache-mode: none
     concurrency:
       group: ci-lint-workflows-${{ github.ref }}
       cancel-in-progress: ${{ github.ref != 'refs/heads/main' }}
@@ -51,23 +51,25 @@ jobs:
       - name: Run zizmor
         uses: zizmorcore/zizmor-action@1b4550e929643b8b26a62303c6bd64814271a4f1 # v0.9.2
         with:
+          version: "1.33.1"
           advanced-security: false
           annotations: true
           strict-collection: true
 
   dependency-review:
     if: >-
-      github.event_name == 'pull_request' &&
+      (github.event_name == 'pull_request' || github.event_name == 'merge_group') &&
       (github.repository == 'cloudflare/cf-action' || vars.ENABLE_DEPENDENCY_REVIEW == 'true')
     runs-on: ubuntu-slim
     timeout-minutes: 10
-    cache-mode: none
     concurrency:
       group: ci-dependency-review-${{ github.ref }}
       cancel-in-progress: true
     steps:
       - name: Dependency Review
         uses: actions/dependency-review-action@bbc44d14a204704ccc493733616cd1e93a0321ec # v5.0.1
+        with:
+          fail-on-scopes: runtime, development
 
   test:
     strategy:
@@ -76,6 +78,7 @@ jobs:
         os: [ubuntu-latest, macos-latest, windows-latest]
     runs-on: ${{ matrix.os }}
     timeout-minutes: 15
+    cache-mode: write
     concurrency:
       group: ci-test-${{ matrix.os }}-${{ github.ref }}
       cancel-in-progress: ${{ github.ref != 'refs/heads/main' }}
@@ -231,7 +234,6 @@ jobs:
       github.event.pull_request.user.login != 'dependabot[bot]'
     runs-on: ubuntu-latest
     timeout-minutes: 15
-    cache-mode: none
     environment: preview-e2e
     concurrency:
       group: ci-preview-e2e-pr-${{ github.event.pull_request.number }}

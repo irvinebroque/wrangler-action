@@ -12,6 +12,7 @@ concurrency:
   cancel-in-progress: ${{ github.ref != 'refs/heads/main' }}
 permissions:
   contents: read
+cache-mode: none
 jobs:
   semgrep:
     name: semgrep-oss
@@ -25,27 +26,23 @@ jobs:
         with:
           fetch-depth: 1
           persist-credentials: false
-      - name: Detect Python version
-        id: python-version
-        run: echo "version=$(python3 -c 'import sys; print(f"{sys.version_info.major}.{sys.version_info.minor}")')" >> "$GITHUB_OUTPUT"
-      # Cache pip's wheel download cache rather than installed executables in
-      # ~/.local so pip cryptographically verifies every wheel's SHA-256 against
-      # requirements.txt on every run.
-      - name: Cache pip downloads
-        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+      - name: Setup Python
+        uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
         with:
-          path: ~/.cache/pip
-          key: semgrep-pip-${{ runner.os }}-${{ runner.arch }}-py${{ steps.python-version.outputs.version }}-${{ hashFiles('.github/semgrep/requirements.txt') }}
+          python-version: "3.12"
+      # Install hash-verified wheels into an isolated venv so system packages
+      # never bypass --require-hashes and runner OS upgrades cannot drift Python.
       - name: Install hash-verified Semgrep wheels
-        run: >-
-          pip install
-          --user
-          --no-deps
-          --only-binary=:all:
-          --require-hashes
-          -r .github/semgrep/requirements.txt
-      - name: Add Semgrep to PATH
-        run: echo "$HOME/.local/bin" >> "$GITHUB_PATH"
+        shell: bash
+        run: |
+          set -euo pipefail
+          python -m venv "${RUNNER_TEMP}/semgrep-venv"
+          "${RUNNER_TEMP}/semgrep-venv/bin/pip" install \
+            --no-deps \
+            --only-binary=:all: \
+            --require-hashes \
+            -r .github/semgrep/requirements.txt
+          echo "${RUNNER_TEMP}/semgrep-venv/bin" >> "${GITHUB_PATH}"
       - name: Run Semgrep scan
         run: >-
           semgrep scan
@@ -57,11 +54,22 @@ jobs:
           --error
           --metrics=off
           --disable-version-check
+      - name: Check SARIF output
+        id: sarif
+        if: always()
+        shell: bash
+        run: |
+          if [[ -s "${RUNNER_TEMP}/semgrep.sarif" ]]; then
+            echo "exists=true" >> "${GITHUB_OUTPUT}"
+          else
+            echo "exists=false" >> "${GITHUB_OUTPUT}"
+          fi
       - name: Upload Semgrep SARIF
         if: >-
           always() &&
+          steps.sarif.outputs.exists == 'true' &&
           (github.event_name != 'pull_request' || github.event.pull_request.head.repo.id == github.event.repository.id)
-        continue-on-error: true
+        continue-on-error: ${{ github.repository != 'cloudflare/cf-action' }}
         uses: github/codeql-action/upload-sarif@915412ff23e8b7659517e607487dbeae018f2934 # v4.39.5
         with:
           sarif_file: ${{ runner.temp }}/semgrep.sarif
