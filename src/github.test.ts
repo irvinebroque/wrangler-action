@@ -316,6 +316,80 @@ describe("github helpers", () => {
 		);
 	});
 
+	it("recovers from 403 on another bot's comment when upserting sticky PR comments", async () => {
+		// Another bot quoted the marker before our own bot comment; update ours.
+		octokit.paginate.iterator.mockReturnValueOnce(
+			asyncPages([
+				[
+					{
+						id: 10,
+						user: { type: "Bot", login: "other-bot[bot]" },
+						body: "<!-- cf-action-preview worker=api preview=pr-42 -->\nquoted",
+					},
+					{
+						id: 11,
+						user: { type: "Bot", login: "github-actions[bot]" },
+						body: "<!-- cf-action-preview worker=api preview=pr-42 -->\nours",
+					},
+				],
+			]),
+		);
+		octokit.rest.issues.updateComment
+			.mockRejectedValueOnce(
+				Object.assign(new Error("Forbidden"), { status: 403 }),
+			)
+			.mockResolvedValueOnce({});
+
+		await upsertPreviewComment({
+			githubToken: "gh-token",
+			prNumber: 42,
+			workerName: "api",
+			previewName: "pr-42",
+			previewUrl: "https://pr-42.api.workers.dev",
+		});
+
+		expect(octokit.rest.issues.updateComment).toHaveBeenCalledTimes(2);
+		expect(octokit.rest.issues.updateComment).toHaveBeenNthCalledWith(
+			2,
+			expect.objectContaining({ comment_id: 11 }),
+		);
+		expect(octokit.rest.issues.createComment).not.toHaveBeenCalled();
+
+		// Only another bot's comment matched -> fall back to creating our own comment.
+		vi.clearAllMocks();
+		octokit.paginate.iterator.mockReturnValueOnce(
+			asyncPages([
+				[
+					{
+						id: 10,
+						user: { type: "Bot", login: "other-bot[bot]" },
+						body: "<!-- cf-action-preview worker=api preview=pr-42 -->\nquoted",
+					},
+				],
+			]),
+		);
+		octokit.rest.issues.updateComment.mockRejectedValueOnce(
+			Object.assign(new Error("Forbidden"), { status: 403 }),
+		);
+		octokit.rest.issues.createComment.mockResolvedValueOnce({});
+
+		await upsertPreviewComment({
+			githubToken: "gh-token",
+			prNumber: 42,
+			workerName: "api",
+			previewName: "pr-42",
+			previewUrl: "https://pr-42.api.workers.dev",
+		});
+
+		expect(octokit.rest.issues.createComment).toHaveBeenCalledWith(
+			expect.objectContaining({
+				issue_number: 42,
+				body: expect.stringContaining("https://pr-42.api.workers.dev"),
+			}),
+		);
+		expect(core.warning).not.toHaveBeenCalled();
+	});
+
 	it("updates matching bot PR comments on deletion, skips non-bot comments, and tolerates per-comment 403", async () => {
 		octokit.paginate.iterator.mockReturnValueOnce(
 			asyncPages([

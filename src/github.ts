@@ -365,7 +365,7 @@ export async function upsertPreviewComment(params: {
 	});
 
 	try {
-		let existingId: number | undefined;
+		const matchingIds: number[] = [];
 		for await (const { data: comments } of octokit.paginate.iterator(
 			octokit.rest.issues.listComments,
 			{
@@ -375,23 +375,36 @@ export async function upsertPreviewComment(params: {
 				per_page: 100,
 			},
 		)) {
-			const match = comments.find(
-				(c) => isBotComment(c) && c.body?.includes(marker),
-			);
-			if (match) {
-				existingId = match.id;
-				break;
+			for (const c of comments) {
+				if (isBotComment(c) && c.body?.includes(marker)) {
+					matchingIds.push(c.id);
+				}
 			}
 		}
 
-		if (existingId !== undefined) {
-			await octokit.rest.issues.updateComment({
-				owner,
-				repo,
-				comment_id: existingId,
-				body,
-			});
-		} else {
+		let updated = false;
+		for (const commentId of matchingIds) {
+			try {
+				await octokit.rest.issues.updateComment({
+					owner,
+					repo,
+					comment_id: commentId,
+					body,
+				});
+				updated = true;
+				break;
+			} catch (error) {
+				if (isPermissionDeniedError(error)) {
+					core.info(
+						`Skipping PR preview comment update for comment ${commentId}: token cannot edit this comment.`,
+					);
+					continue;
+				}
+				throw error;
+			}
+		}
+
+		if (!updated) {
 			await octokit.rest.issues.createComment({
 				owner,
 				repo,
