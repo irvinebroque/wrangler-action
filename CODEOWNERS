@@ -1,11 +1,14 @@
 * @cloudflare/wrangler @cloudflare/banda-team
 
+CODEOWNERS @cloudflare/wrangler-admins @cloudflare/banda-team
 CHANGELOG.md @cloudflare/wrangler-admins @cloudflare/banda-team
 action.yml @cloudflare/wrangler-admins @cloudflare/banda-team
 package.json @cloudflare/wrangler-admins @cloudflare/banda-team
 package-lock.json @cloudflare/wrangler-admins @cloudflare/banda-team
+tsconfig.workflows.json @cloudflare/wrangler-admins @cloudflare/banda-team
 .changeset/config.json @cloudflare/wrangler-admins @cloudflare/banda-team
 .github/workflows/ @cloudflare/wrangler-admins @cloudflare/banda-team
 .github/dependabot.yml @cloudflare/wrangler-admins @cloudflare/banda-team
 .github/semgrep/ @cloudflare/wrangler-admins @cloudflare/banda-team
 scripts/ @cloudflare/wrangler-admins @cloudflare/banda-team
+src/test/fixtures/worker/ @cloudflare/wrangler-admins @cloudflare/banda-team
