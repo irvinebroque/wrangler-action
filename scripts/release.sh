@@ -67,9 +67,17 @@ VERSION="${VERSION}" node -e '
   }
 '
 
-# Compile and smoke-test the bundled action before creating the compiled release
-# commit and tag (without modifying main).
-npm run build
+# Compile (unless prebuilt in an unprivileged verify job) and smoke-test the
+# bundled action before creating the compiled release commit and tag (without
+# modifying main).
+if [[ "${PREBUILT_BUNDLE:-}" == "true" ]]; then
+  if [[ ! -f dist/index.mjs ]]; then
+    echo "Error: PREBUILT_BUNDLE=true was set, but dist/index.mjs is missing." >&2
+    exit 1
+  fi
+else
+  npm run build
+fi
 node --check dist/index.mjs
 
 # End-to-end offline smoke test of the compiled Node 24 ESM bundle in a
