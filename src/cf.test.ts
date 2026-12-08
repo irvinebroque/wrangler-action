@@ -258,20 +258,21 @@ describe("writeSecretsFile", () => {
 			.mockImplementation(() => {});
 		const dir = makeTempDir();
 		const file = writeSecretsFile(dir, ["PEM_KEY", "DOLLAR_VAL"], {
-			PEM_KEY: "line1\nline2",
+			PEM_KEY: "line1\r\nline2\rline3",
 			DOLLAR_VAL: "$NOT_EXPANDED",
 		});
 
 		expect(JSON.parse(readFileSync(file, "utf8"))).toEqual({
-			PEM_KEY: "line1\nline2",
+			PEM_KEY: "line1\r\nline2\rline3",
 			DOLLAR_VAL: "$NOT_EXPANDED",
 		});
 		if (process.platform !== "win32") {
 			expect(statSync(file).mode & 0o777).toBe(0o600);
 		}
-		expect(setSecretSpy).toHaveBeenCalledWith("line1\nline2");
+		expect(setSecretSpy).toHaveBeenCalledWith("line1\r\nline2\rline3");
 		expect(setSecretSpy).toHaveBeenCalledWith("line1");
 		expect(setSecretSpy).toHaveBeenCalledWith("line2");
+		expect(setSecretSpy).toHaveBeenCalledWith("line3");
 		expect(setSecretSpy).toHaveBeenCalledWith("$NOT_EXPANDED");
 	});
 
@@ -329,6 +330,9 @@ describe("packageSpecForVersion & npm install hardening", () => {
 				ACTIONS_ID_TOKEN_REQUEST_TOKEN: "oidc-tok",
 				NPM_TOKEN: "npm-tok",
 				NODE_AUTH_TOKEN: "node-auth-tok",
+				NPM_CONFIG_USERCONFIG: "/tmp/runner/.npmrc",
+				npm_config__auth: "base64-creds",
+				NPM_CONFIG__AUTHTOKEN: "auth-tok",
 				"INPUT_API-TOKEN": "cf-tok",
 				"input_github-token": "gh-tok",
 				INPUT_CUSTOM: "custom",
@@ -339,7 +343,7 @@ describe("packageSpecForVersion & npm install hardening", () => {
 		expect(npmEnv).toEqual({ PATH: "/usr/bin" });
 	});
 
-	it("strips INPUT_* and Actions runner tokens from cf exec env without stripping explicit Cloudflare credentials", () => {
+	it("strips INPUT_*, Actions runner tokens, and workflow-command file paths from cf exec env without stripping explicit Cloudflare credentials", () => {
 		const cfEnv = buildCfExecEnv(
 			{
 				PATH: "/usr/bin",
@@ -349,6 +353,11 @@ describe("packageSpecForVersion & npm install hardening", () => {
 				INPUT_SECRETS: "MY_SECRET",
 				ACTIONS_RUNTIME_TOKEN: "runtime-tok",
 				ACTIONS_ID_TOKEN_REQUEST_TOKEN: "oidc-tok",
+				GITHUB_ENV: "/tmp/github_env",
+				GITHUB_PATH: "/tmp/github_path",
+				GITHUB_OUTPUT: "/tmp/github_output",
+				GITHUB_STATE: "/tmp/github_state",
+				GITHUB_STEP_SUMMARY: "/tmp/github_summary",
 				MY_SECRET: "val",
 			},
 			{
@@ -364,6 +373,11 @@ describe("packageSpecForVersion & npm install hardening", () => {
 		expect(cfEnv.INPUT_SECRETS).toBeUndefined();
 		expect(cfEnv.ACTIONS_RUNTIME_TOKEN).toBeUndefined();
 		expect(cfEnv.ACTIONS_ID_TOKEN_REQUEST_TOKEN).toBeUndefined();
+		expect(cfEnv.GITHUB_ENV).toBeUndefined();
+		expect(cfEnv.GITHUB_PATH).toBeUndefined();
+		expect(cfEnv.GITHUB_OUTPUT).toBeUndefined();
+		expect(cfEnv.GITHUB_STATE).toBeUndefined();
+		expect(cfEnv.GITHUB_STEP_SUMMARY).toBeUndefined();
 		expect(cfEnv.CLOUDFLARE_API_TOKEN).toBe("cf-tok");
 		expect(cfEnv.CLOUDFLARE_ACCOUNT_ID).toBe("acct-1");
 		expect(cfEnv.CF_OUTPUT_FILE_PATH).toBe("/tmp/out.ndjson");

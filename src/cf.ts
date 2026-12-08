@@ -406,7 +406,7 @@ export function maskSecretValue(value: string | undefined): void {
 	// also register each non-whitespace line (skipping whitespace-only lines so
 	// we never register " " and corrupt subsequent job logs).
 	if (value.includes("\n") || value.includes("\r")) {
-		for (const line of value.split(/\r?\n/)) {
+		for (const line of value.split(/\r\n|\r|\n/)) {
 			if (line.trim().length > 0) {
 				core.setSecret(line);
 			}
@@ -449,6 +449,9 @@ const SENSITIVE_NPM_ENV_KEYS = new Set([
 	"ACTIONS_ID_TOKEN_REQUEST_TOKEN",
 	"NPM_TOKEN",
 	"NODE_AUTH_TOKEN",
+	"NPM_CONFIG_USERCONFIG",
+	"NPM_CONFIG__AUTH",
+	"NPM_CONFIG__AUTHTOKEN",
 	"GITHUB_ENV",
 	"GITHUB_PATH",
 	"GITHUB_OUTPUT",
@@ -463,6 +466,11 @@ const CF_STRIPPED_ENV_KEYS = new Set([
 	"INPUT_SECRETS",
 	"ACTIONS_RUNTIME_TOKEN",
 	"ACTIONS_ID_TOKEN_REQUEST_TOKEN",
+	"GITHUB_ENV",
+	"GITHUB_PATH",
+	"GITHUB_OUTPUT",
+	"GITHUB_STATE",
+	"GITHUB_STEP_SUMMARY",
 ]);
 
 export function buildNpmInstallEnv(
