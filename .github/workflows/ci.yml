@@ -1,0 +1,294 @@
+name: cf-action Self Testing
+
+on:
+  push:
+    branches:
+      - main
+  pull_request:
+    branches:
+      - main
+  merge_group: {}
+  workflow_dispatch: {}
+
+permissions:
+  contents: read
+cache-mode: none
+
+jobs:
+  lint-workflows:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    concurrency:
+      group: ci-lint-workflows-${{ github.ref }}
+      cancel-in-progress: ${{ github.ref != 'refs/heads/main' }}
+    steps:
+      - name: Checkout Repo
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Run shellcheck on scripts
+        shell: bash
+        run: shellcheck -x scripts/*.sh scripts/lib/*.sh
+
+      - name: Run actionlint
+        shell: bash
+        run: |
+          set -euo pipefail
+          # Pinned manually with SHA-256 (not tracked by Dependabot); check
+          # https://github.com/rhysd/actionlint/releases periodically and drop
+          # the `cache-mode` ignore once actionlint supports it.
+          ACTIONLINT_VERSION="1.7.12"
+          ACTIONLINT_SHA256="8aca8db96f1b94770f1b0d72b6dddcb1ebb8123cb3712530b08cc387b349a3d8"
+          ARCHIVE="actionlint_${ACTIONLINT_VERSION}_linux_amd64.tar.gz"
+          curl -fsSL "https://github.com/rhysd/actionlint/releases/download/v${ACTIONLINT_VERSION}/${ARCHIVE}" -o "${RUNNER_TEMP}/${ARCHIVE}"
+          echo "${ACTIONLINT_SHA256}  ${RUNNER_TEMP}/${ARCHIVE}" | sha256sum -c -
+          tar -xzf "${RUNNER_TEMP}/${ARCHIVE}" -C "${RUNNER_TEMP}" actionlint
+          "${RUNNER_TEMP}/actionlint" \
+            -ignore 'file "dist/index\.mjs" does not exist' \
+            -ignore 'unexpected key "cache-mode"'
+
+      - name: Run zizmor
+        uses: zizmorcore/zizmor-action@1b4550e929643b8b26a62303c6bd64814271a4f1 # v0.9.2
+        with:
+          version: "1.33.1"
+          advanced-security: false
+          annotations: true
+          strict-collection: true
+
+  dependency-review:
+    if: >-
+      (github.event_name == 'pull_request' || github.event_name == 'merge_group') &&
+      (github.repository == 'cloudflare/cf-action' || vars.ENABLE_DEPENDENCY_REVIEW == 'true')
+    runs-on: ubuntu-slim
+    timeout-minutes: 10
+    concurrency:
+      group: ci-dependency-review-${{ github.ref }}
+      cancel-in-progress: true
+    steps:
+      - name: Dependency Review
+        uses: actions/dependency-review-action@bbc44d14a204704ccc493733616cd1e93a0321ec # v5.0.1
+        with:
+          fail-on-scopes: runtime, development
+
+  test:
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, macos-latest, windows-latest]
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 15
+    cache-mode: write
+    concurrency:
+      group: ci-test-${{ matrix.os }}-${{ github.ref }}
+      cancel-in-progress: ${{ github.ref != 'refs/heads/main' }}
+    steps:
+      - name: Checkout Repo
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Setup Node.js
+        uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: "24"
+          cache: "npm"
+          cache-dependency-path: |
+            package-lock.json
+            src/test/fixtures/worker/package-lock.json
+
+      - name: Install dependencies
+        run: npm ci --ignore-scripts
+
+      - name: Check (format, lint, typecheck)
+        run: npm run check
+
+      - name: Unit Tests
+        run: npm run test
+
+      - name: Build Action
+        run: npm run build
+
+      - name: Install Fixture Dependencies
+        run: npm ci
+        working-directory: ./src/test/fixtures/worker
+
+      - name: Dry-run deploy with local cf
+        id: dry-run-local
+        # dist/index.mjs is gitignored and built in-workspace above, so $/ cannot be used here.
+        uses: ./ # zizmor: ignore[self-repository]
+        with:
+          working-directory: ./src/test/fixtures/worker
+          command: deploy --dry-run
+          github-token: ""
+
+      - name: Verify dry-run outputs
+        shell: bash
+        env:
+          WORKER_NAME: ${{ steps.dry-run-local.outputs.worker-name }}
+        run: |
+          test "$WORKER_NAME" = "cf-action-test-worker"
+
+      - name: Dry-run previews delete without worker input
+        id: dry-run-preview-delete
+        uses: ./ # zizmor: ignore[self-repository]
+        with:
+          working-directory: ./src/test/fixtures/worker
+          command: previews delete pr-42 --dry-run
+          github-token: ""
+
+      - name: Verify previews delete dry-run outputs
+        shell: bash
+        env:
+          WORKER_NAME: ${{ steps.dry-run-preview-delete.outputs.worker-name }}
+          PREVIEW_NAME: ${{ steps.dry-run-preview-delete.outputs.preview-name }}
+          COMMAND_OUTPUT: ${{ steps.dry-run-preview-delete.outputs.command-output }}
+        run: |
+          test "$WORKER_NAME" = "cf-action-test-worker"
+          test "$PREVIEW_NAME" = "pr-42"
+          grep -q "/workers/workers/cf-action-test-worker/previews/pr-42" <<< "$COMMAND_OUTPUT"
+
+      - name: Dry-run deploy with mode input
+        id: dry-run-mode-deploy
+        uses: ./ # zizmor: ignore[self-repository]
+        with:
+          working-directory: ./src/test/fixtures/worker
+          mode: staging
+          command: deploy --dry-run
+          github-token: ""
+
+      - name: Dry-run previews delete with mode input
+        id: dry-run-mode-preview-delete
+        uses: ./ # zizmor: ignore[self-repository]
+        with:
+          working-directory: ./src/test/fixtures/worker
+          mode: staging
+          command: previews delete pr-42 --dry-run
+          github-token: ""
+
+      - name: Verify mode dry-run outputs
+        shell: bash
+        env:
+          DEPLOY_WORKER_NAME: ${{ steps.dry-run-mode-deploy.outputs.worker-name }}
+          DELETE_WORKER_NAME: ${{ steps.dry-run-mode-preview-delete.outputs.worker-name }}
+          DELETE_COMMAND_OUTPUT: ${{ steps.dry-run-mode-preview-delete.outputs.command-output }}
+        run: |
+          test "$DEPLOY_WORKER_NAME" = "cf-action-test-worker-staging"
+          test "$DELETE_WORKER_NAME" = "cf-action-test-worker-staging"
+          grep -q "/workers/workers/cf-action-test-worker-staging/previews/pr-42" <<< "$DELETE_COMMAND_OUTPUT"
+
+      - name: Dry-run deploy with explicit cf-version and secrets
+        id: dry-run-explicit
+        uses: ./ # zizmor: ignore[self-repository]
+        with:
+          working-directory: ./src/test/fixtures/worker
+          cf-version: 1.0.0-rc.9
+          command: deploy --dry-run
+          secrets: |
+            SECRET1
+            SECRET2
+          github-token: ""
+        env:
+          SECRET1: dry-run-secret-1
+          SECRET2: dry-run-secret-2
+
+      - name: Verify explicit cf-version outputs and secrets cleanup
+        shell: bash
+        env:
+          WORKER_NAME: ${{ steps.dry-run-explicit.outputs.worker-name }}
+        run: |
+          test "$WORKER_NAME" = "cf-action-test-worker"
+          shopt -s nullglob
+          leaked=("${RUNNER_TEMP}"/cf-secrets-*.json)
+          test "${#leaked[@]}" -eq 0
+
+      - name: Dry-run deploy with semver range cf-version
+        id: dry-run-semver
+        if: matrix.os == 'ubuntu-latest'
+        uses: ./ # zizmor: ignore[self-repository]
+        with:
+          working-directory: ./src/test/fixtures/worker
+          cf-version: "^1.0.0-rc.9"
+          command: deploy --dry-run
+          github-token: ""
+
+      - name: Verify semver range dry-run outputs
+        if: matrix.os == 'ubuntu-latest'
+        shell: bash
+        env:
+          WORKER_NAME: ${{ steps.dry-run-semver.outputs.worker-name }}
+        run: |
+          test "$WORKER_NAME" = "cf-action-test-worker"
+
+  preview-e2e:
+    needs: [test, lint-workflows]
+    if: >-
+      github.event_name == 'pull_request' &&
+      vars.WORKERS_PREVIEWS_LIVE == 'true' &&
+      github.event.pull_request.head.repo.id == github.event.repository.id &&
+      github.actor != 'dependabot[bot]' &&
+      github.event.pull_request.user.login != 'dependabot[bot]'
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    environment: preview-e2e
+    concurrency:
+      group: ci-preview-e2e-pr-${{ github.event.pull_request.number }}
+      cancel-in-progress: false
+    permissions:
+      contents: read
+      deployments: write
+      pull-requests: write
+    steps:
+      - name: Checkout Repo
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Setup Node.js
+        uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: "24"
+
+      - name: Install dependencies
+        run: npm ci --ignore-scripts
+
+      - name: Build Action
+        run: npm run build
+
+      - name: Install Fixture Dependencies
+        run: npm ci
+        working-directory: ./src/test/fixtures/worker
+
+      - name: Deploy Workers Preview
+        id: preview
+        timeout-minutes: 5
+        uses: ./ # zizmor: ignore[self-repository]
+        with:
+          working-directory: ./src/test/fixtures/worker
+          api-token: ${{ secrets.CLOUDFLARE_API_TOKEN }}
+          account-id: ${{ vars.CLOUDFLARE_ACCOUNT_ID }}
+          preview-name: cf-action-ci-${{ github.event.pull_request.number }}
+          secrets: |
+            SECRET1
+            SECRET2
+        env:
+          SECRET1: ${{ secrets.SECRET1 }}
+          SECRET2: ${{ secrets.SECRET2 }}
+
+      - name: Health Check Workers Preview
+        timeout-minutes: 3
+        env:
+          PREVIEW_URL: ${{ steps.preview.outputs.preview-url }}
+        run: |
+          node .github/workflows/previewHealthCheck.ts "$PREVIEW_URL"
+          node .github/workflows/previewHealthCheck.ts "$PREVIEW_URL" /secret-health-check
+
+      - name: Clean Up Workers Preview
+        if: always() && (steps.preview.outcome == 'success' || steps.preview.outcome == 'failure' || steps.preview.outcome == 'cancelled')
+        timeout-minutes: 3
+        uses: ./ # zizmor: ignore[self-repository]
+        with:
+          working-directory: ./src/test/fixtures/worker
+          api-token: ${{ secrets.CLOUDFLARE_API_TOKEN }}
+          account-id: ${{ vars.CLOUDFLARE_ACCOUNT_ID }}
+          command: previews delete cf-action-ci-${{ github.event.pull_request.number }} --force

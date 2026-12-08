@@ -1,20 +1,17 @@
 {
-	"files": ["./src/index.ts"],
 	"compilerOptions": {
 		"strict": true,
-		"composite": true,
-		"incremental": true,
+		"noEmit": true,
 		"esModuleInterop": true,
 		"skipLibCheck": true,
 		"isolatedModules": true,
 		"target": "ESNext",
 		"module": "ESNext",
+		"moduleDetection": "force",
 		"moduleResolution": "Bundler",
-		"rootDir": "./src",
-		"outDir": "./dist",
 		"lib": ["ESNext"],
-		"types": ["node", "@cloudflare/workers-types"]
+		"types": ["node"]
 	},
-	"exclude": ["node_modules"],
-	"include": ["src"]
+	"exclude": ["node_modules", "dist", "src/test/fixtures"],
+	"include": ["src", "vite.config.ts", ".github/workflows/**/*.ts"]
 }

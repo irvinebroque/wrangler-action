@@ -1,40 +1,36 @@
-import { Result } from "better-result";
+const rawUrl = process.argv[2];
+const pathSuffix = process.argv[3] ?? "";
 
-const previewUrl = process.argv.at(-1);
-
-if (!previewUrl) {
+if (!rawUrl) {
 	throw new Error(
 		"Please provide the Workers Preview URL as an argument when calling this program.",
 	);
 }
 
-const result = await Result.tryPromise(
-	async () => {
-		const response = await fetch(previewUrl);
+const targetUrl = new URL(pathSuffix, rawUrl).toString();
+const maxAttempts = 5;
+const requestTimeoutMs = 10_000;
 
-		if (!response.ok) {
-			throw new Error(
-				`Workers Preview is not healthy. HTTP status: ${response.status}`,
+for (let attempt = 1; attempt <= maxAttempts; attempt++) {
+	try {
+		const response = await fetch(targetUrl, {
+			signal: AbortSignal.timeout(requestTimeoutMs),
+		});
+		if (response.ok) {
+			console.log(
+				`Workers Preview is healthy at ${targetUrl}. HTTP status: ${response.status}`,
 			);
+			process.exit(0);
 		}
-
-		return response.status;
-	},
-	{
-		retry: {
-			times: 5,
-			delayMs: 2000,
-			backoff: "exponential",
-		},
-	},
-);
-
-result.match({
-	ok: (status) => {
-		console.log(`Workers Preview is healthy. HTTP status: ${status}`);
-	},
-	err: (error) => {
-		console.error(error);
-		process.exit(1);
-	},
-});
+		throw new Error(
+			`Workers Preview is not healthy at ${targetUrl}. HTTP status: ${response.status}`,
+		);
+	} catch (error) {
+		if (attempt === maxAttempts) {
+			console.error(error);
+			process.exit(1);
+		}
+		const delayMs = 2000 * 2 ** (attempt - 1);
+		await new Promise((resolve) => setTimeout(resolve, delayMs));
+	}
+}

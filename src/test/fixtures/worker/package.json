@@ -1,0 +1,11 @@
+{
+	"name": "cf-action-test-worker",
+	"version": "0.0.0",
+	"private": true,
+	"type": "module",
+	"devDependencies": {
+		"@cloudflare/vite-plugin": "2.0.0-rc.10",
+		"cf": "1.0.0-rc.9",
+		"vite": "^7.0.0"
+	}
+}
