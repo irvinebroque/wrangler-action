@@ -81,3 +81,45 @@ resolve_remote_tag_commit() {
         }
       '
 }
+
+# Check whether a GitHub Release exists for a tag.
+# Returns 0 if found, 1 if HTTP 404 (absent), and 2 on API/auth/network errors.
+check_github_release_exists() {
+  local tag="$1"
+  local token="${2:-}"
+  local repo="${3:-${GITHUB_REPOSITORY:-}}"
+
+  if [[ -z "${repo}" ]]; then
+    if [[ -n "${token}" ]]; then
+      repo="$(GH_TOKEN="${token}" gh repo view --json nameWithOwner --jq '.nameWithOwner' 2>/dev/null || true)"
+    else
+      repo="$(gh repo view --json nameWithOwner --jq '.nameWithOwner' 2>/dev/null || true)"
+    fi
+  fi
+  if [[ -z "${repo}" ]]; then
+    echo "Error: Could not determine repository name to check GitHub Release ${tag}." >&2
+    return 2
+  fi
+
+  local err_file
+  err_file="$(mktemp)"
+  local status=0
+  if [[ -n "${token}" ]]; then
+    GH_TOKEN="${token}" gh api "/repos/${repo}/releases/tags/${tag}" >/dev/null 2>"${err_file}" || status=$?
+  else
+    gh api "/repos/${repo}/releases/tags/${tag}" >/dev/null 2>"${err_file}" || status=$?
+  fi
+
+  if [[ "${status}" -eq 0 ]]; then
+    rm -f "${err_file}"
+    return 0
+  fi
+  if grep -qE 'HTTP 404\b' "${err_file}"; then
+    rm -f "${err_file}"
+    return 1
+  fi
+
+  cat "${err_file}" >&2
+  rm -f "${err_file}"
+  return 2
+}

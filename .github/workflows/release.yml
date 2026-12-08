@@ -62,8 +62,13 @@ jobs:
 
           HAS_CHANGESETS="$(
             node --input-type=module -e '
-              import readChangesets from "@changesets/read";
-              const changesets = await readChangesets(process.cwd());
+              import { readPreState } from "@changesets/pre";
+              import { readChangesets } from "@changesets/read";
+              const preState = await readPreState(process.cwd());
+              let changesets = await readChangesets(process.cwd());
+              if (preState?.mode === "pre") {
+                changesets = changesets.filter((c) => !c.id.startsWith("pre/"));
+              }
               const hasNonEmpty = changesets.some((c) => c.releases.length > 0);
               process.stdout.write(hasNonEmpty ? "true" : "false");
             '
@@ -78,12 +83,19 @@ jobs:
             TAG_COMMIT="$(resolve_remote_tag_commit "${RELEASE_TAG}")"
             if [[ -z "${TAG_COMMIT}" ]]; then
               NEEDS_PUBLISH="true"
-            elif ! gh release view "${RELEASE_TAG}" >/dev/null 2>&1; then
-              NEEDS_PUBLISH="true"
-            elif [[ "${RELEASE_TAG}" != *-* ]]; then
-              MAJOR_COMMIT="$(resolve_remote_tag_commit "${MAJOR_TAG}")"
-              if [[ "${MAJOR_COMMIT}" != "${TAG_COMMIT}" ]]; then
+            else
+              RELEASE_CHECK_STATUS=0
+              check_github_release_exists "${RELEASE_TAG}" "${GH_TOKEN}" "${GITHUB_REPOSITORY}" || RELEASE_CHECK_STATUS=$?
+              if [[ "${RELEASE_CHECK_STATUS}" -eq 1 ]]; then
                 NEEDS_PUBLISH="true"
+              elif [[ "${RELEASE_CHECK_STATUS}" -ne 0 ]]; then
+                echo "Error: Failed to check whether GitHub Release ${RELEASE_TAG} exists." >&2
+                exit 1
+              elif [[ "${RELEASE_TAG}" != *-* ]]; then
+                MAJOR_COMMIT="$(resolve_remote_tag_commit "${MAJOR_TAG}")"
+                if [[ "${MAJOR_COMMIT}" != "${TAG_COMMIT}" ]]; then
+                  NEEDS_PUBLISH="true"
+                fi
               fi
             fi
           fi

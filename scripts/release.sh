@@ -202,17 +202,23 @@ if [[ "${GITHUB_ACTIONS:-}" == "true" ]]; then
   git cat-file -e "${RELEASE_TAG}:dist/index.mjs"
   test "$(git rev-parse "${RELEASE_TAG}^{commit}")" = "${COMPILED_SHA}"
 else
-  # Local non-CI fallback: create a local compiled commit and tag without pushing.
-  git add --force dist/index.mjs
+  # Local non-CI fallback: build a compiled tree and commit via a temporary index
+  # so the checked-out branch (e.g. main) and user index are never modified.
+  TEMP_INDEX="${WORK_TMP}/index"
+  cp "$(git rev-parse --git-path index)" "${TEMP_INDEX}"
+  GIT_INDEX_FILE="${TEMP_INDEX}" git add --force dist/index.mjs
+  TREE_SHA="$(GIT_INDEX_FILE="${TEMP_INDEX}" git write-tree)"
   if [[ -n "$(git config user.name || true)" && -n "$(git config user.email || true)" ]]; then
-    git commit --message "Automatic compilation"
+    COMPILED_SHA="$(git commit-tree "${TREE_SHA}" -p HEAD -m "Automatic compilation")"
   else
-    git \
-      -c user.name="github-actions[bot]" \
-      -c user.email="41898282+github-actions[bot]@users.noreply.github.com" \
-      commit --message "Automatic compilation"
+    COMPILED_SHA="$(
+      GIT_AUTHOR_NAME="github-actions[bot]" \
+      GIT_AUTHOR_EMAIL="41898282+github-actions[bot]@users.noreply.github.com" \
+      GIT_COMMITTER_NAME="github-actions[bot]" \
+      GIT_COMMITTER_EMAIL="41898282+github-actions[bot]@users.noreply.github.com" \
+      git commit-tree "${TREE_SHA}" -p HEAD -m "Automatic compilation"
+    )"
   fi
-  COMPILED_SHA="$(git rev-parse HEAD)"
   git tag -a "${RELEASE_TAG}" -m "Release ${RELEASE_TAG}" "${COMPILED_SHA}"
   git cat-file -e "${RELEASE_TAG}:dist/index.mjs"
   test "$(git rev-parse "${RELEASE_TAG}^{commit}")" = "${COMPILED_SHA}"

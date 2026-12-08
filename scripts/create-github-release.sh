@@ -19,9 +19,19 @@ git cat-file -e "${RELEASE_TAG}:dist/index.mjs"
 
 # Idempotent check: if the GitHub Release already exists, exit cleanly so
 # subsequent steps (such as floating major tag updates) can still complete.
-if gh release view "${RELEASE_TAG}" >/dev/null 2>&1; then
+RELEASE_CHECK_STATUS=0
+check_github_release_exists "${RELEASE_TAG}" "${TOKEN}" || RELEASE_CHECK_STATUS=$?
+if [[ "${RELEASE_CHECK_STATUS}" -eq 0 ]]; then
   echo "GitHub Release ${RELEASE_TAG} already exists; skipping creation."
   exit 0
+elif [[ "${RELEASE_CHECK_STATUS}" -ne 1 ]]; then
+  echo "Error: Failed to check whether GitHub Release ${RELEASE_TAG} exists." >&2
+  exit 1
+fi
+
+if [[ ! -f CHANGELOG.md ]]; then
+  echo "Error: CHANGELOG.md is missing." >&2
+  exit 1
 fi
 
 WORK_TMP="$(mktemp -d)"

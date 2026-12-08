@@ -8,6 +8,7 @@ source "${SCRIPT_DIR}/lib/git-auth.sh"
 
 RELEASE_TAG="v$(node --print 'require("./package.json").version')"
 MAJOR_TAG="${RELEASE_TAG%%.*}"
+TOKEN="${GH_TOKEN:-${GITHUB_TOKEN:-}}"
 
 # Never move a floating stable major tag (e.g. v1) to a prerelease tag.
 if [[ "${RELEASE_TAG}" == *-* ]]; then
@@ -15,7 +16,7 @@ if [[ "${RELEASE_TAG}" == *-* ]]; then
   exit 0
 fi
 
-configure_git_auth "${GITHUB_TOKEN:-}"
+configure_git_auth "${TOKEN}"
 
 # Verify the immutable version tag was pushed to origin and contains the bundle
 # before moving the floating major tag.
