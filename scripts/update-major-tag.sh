@@ -5,6 +5,12 @@ set -euo pipefail
 RELEASE_TAG="v$(node --print 'require("./package.json").version')"
 MAJOR_TAG="${RELEASE_TAG%%.*}"
 
+# Never move a floating stable major tag (e.g. v1) to a prerelease tag.
+if [[ "${RELEASE_TAG}" == *-* ]]; then
+  echo "Skipping floating major tag update for prerelease ${RELEASE_TAG}."
+  exit 0
+fi
+
 # Pass transient GitHub credentials via git config env vars rather than
 # persisting credentials in .git/config or exposing tokens in argv.
 if [[ -n "${GITHUB_TOKEN:-}" ]]; then

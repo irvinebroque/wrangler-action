@@ -6,6 +6,7 @@ on:
       - main
 
 permissions: {}
+cache-mode: none
 
 concurrency:
   group: ${{ github.workflow }}-${{ github.ref }}
@@ -33,22 +34,28 @@ jobs:
         uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
         with:
           node-version: "24"
-          cache: "npm"
 
       - name: Install modules
         run: npm ci
 
+      - name: Typecheck
+        run: npm run typecheck
+
+      - name: Unit Tests
+        run: npm run test
+
       - name: Create Version PR or Publish Immutable Release
         id: changesets
-        uses: changesets/action@a45c4d594aa4e2c509dc14a9f2b3b67ba3780d0d # v1.9.0
+        uses: changesets/action@ae32849d5ba541f9ae29e40e22a623bc13562f51 # v2.1.2
         with:
+          github-token: ${{ github.token }}
           # Changesets owns the final immutable GitHub release. The custom publish
           # script compiles, smoke-tests, and creates the local version tag before
-          # Changesets pushes the tag and publishes the release.
-          createGithubReleases: true
-          publish: npm run release
-        env:
-          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          # Changesets pushes the compiled tag via transient git CLI auth and
+          # publishes the release.
+          create-github-releases: true
+          push-with-git-cli: true
+          publish-script: npm run release
 
       - name: Update Floating Major Tag
         if: steps.changesets.outputs.published == 'true'

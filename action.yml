@@ -13,7 +13,7 @@ inputs:
     description: "Cloudflare API token (defaults to CLOUDFLARE_API_TOKEN env var)"
     required: false
   account-id:
-    description: "Cloudflare Account ID (defaults to CLOUDFLARE_ACCOUNT_ID env var or cloudflare.config.ts)"
+    description: "Cloudflare Account ID (defaults to CLOUDFLARE_ACCOUNT_ID env var or cloudflare.config.ts). When provided, it is included in Cloudflare Dashboard links on PR comments, GitHub Deployments, and Job Summaries—prefer a repository variable (vars.CLOUDFLARE_ACCOUNT_ID) over a secret."
     required: false
   command:
     description: 'Explicit cf subcommand and arguments to run (for example: "deploy --dry-run" or "workers versions create"). When omitted, automatically runs `deploy` on push, `previews deploy` on pull requests, and `previews delete --force` when a pull request closes.'
