@@ -2,30 +2,27 @@
 
 set -euo pipefail
 
+SCRIPT_DIR="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)"
+# shellcheck source=scripts/lib/git-auth.sh
+source "${SCRIPT_DIR}/lib/git-auth.sh"
+
 VERSION="$(node --print 'require("./package.json").version')"
 RELEASE_TAG="v${VERSION}"
-
-# Pass transient GitHub credentials via git config env vars rather than
-# persisting credentials in .git/config or exposing tokens in argv.
 TOKEN="${GH_TOKEN:-${GITHUB_TOKEN:-}}"
-if [[ -n "${TOKEN}" ]]; then
-  SERVER_URL="${GITHUB_SERVER_URL:-https://github.com}"
-  SERVER_URL="${SERVER_URL%/}"
-  BASIC_AUTH="$(printf 'x-access-token:%s' "${TOKEN}" | base64 | tr -d '\n')"
-  if [[ "${GITHUB_ACTIONS:-}" == "true" ]]; then
-    printf '::add-mask::%s\n' "${BASIC_AUTH}"
-  fi
-  export GIT_CONFIG_COUNT=2
-  export GIT_CONFIG_KEY_0="http.${SERVER_URL}/.extraheader"
-  export GIT_CONFIG_VALUE_0=""
-  export GIT_CONFIG_KEY_1="http.${SERVER_URL}/.extraheader"
-  export GIT_CONFIG_VALUE_1="AUTHORIZATION: basic ${BASIC_AUTH}"
-fi
+
+configure_git_auth "${TOKEN}"
 
 # Fetch the remote version tag and prove it contains the compiled bundle before
 # publishing an immutable GitHub Release on that tag.
 git fetch --force origin "refs/tags/${RELEASE_TAG}:refs/tags/${RELEASE_TAG}"
 git cat-file -e "${RELEASE_TAG}:dist/index.mjs"
+
+# Idempotent check: if the GitHub Release already exists, exit cleanly so
+# subsequent steps (such as floating major tag updates) can still complete.
+if gh release view "${RELEASE_TAG}" >/dev/null 2>&1; then
+  echo "GitHub Release ${RELEASE_TAG} already exists; skipping creation."
+  exit 0
+fi
 
 WORK_TMP="$(mktemp -d)"
 trap 'rm -rf "${WORK_TMP}"' EXIT
@@ -36,14 +33,14 @@ VERSION="${VERSION}" NOTES_FILE="${NOTES_FILE}" node -e '
   const ver = process.env.VERSION;
   const out = process.env.NOTES_FILE;
   const lines = fs.readFileSync("CHANGELOG.md", "utf8").split(/\r?\n/);
-  const prefix = `## ${ver}`;
+  const prefix = "## " + ver;
   const start = lines.findIndex(
     (line) =>
       line.startsWith(prefix) &&
       (line.length === prefix.length || /\s/.test(line[prefix.length])),
   );
   if (start === -1) {
-    console.error(`Error: CHANGELOG.md does not contain a "${prefix}" heading.`);
+    console.error("Error: CHANGELOG.md does not contain a \"" + prefix + "\" heading.");
     process.exit(1);
   }
   const body = [];
@@ -55,10 +52,10 @@ VERSION="${VERSION}" NOTES_FILE="${NOTES_FILE}" node -e '
   }
   const notes = body.join("\n").trim();
   if (!notes) {
-    console.error(`Error: CHANGELOG.md section "${prefix}" is empty.`);
+    console.error("Error: CHANGELOG.md section \"" + prefix + "\" is empty.");
     process.exit(1);
   }
-  fs.writeFileSync(out, `${notes}\n`, "utf8");
+  fs.writeFileSync(out, notes + "\n", "utf8");
 '
 
 GH_ARGS=(

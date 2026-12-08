@@ -4,6 +4,7 @@ on:
   push:
     branches:
       - main
+  workflow_dispatch: {}
 
 permissions: {}
 cache-mode: none
@@ -14,12 +15,17 @@ concurrency:
 
 jobs:
   verify:
-    if: ${{ github.repository == 'cloudflare/cf-action' }}
+    if: >-
+      github.repository == 'cloudflare/cf-action' &&
+      github.ref == 'refs/heads/main'
     name: Verify
     runs-on: ubuntu-latest
     timeout-minutes: 15
     permissions:
       contents: read
+    outputs:
+      has-changesets: ${{ steps.plan.outputs.has-changesets }}
+      needs-publish: ${{ steps.plan.outputs.needs-publish }}
     steps:
       - name: Checkout Repo
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -43,17 +49,106 @@ jobs:
       - name: Check Formatting
         run: npm run check
 
-  release:
-    if: ${{ github.repository == 'cloudflare/cf-action' }}
+      - name: Determine Release Plan
+        id: plan
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          # shellcheck source=scripts/lib/git-auth.sh
+          source ./scripts/lib/git-auth.sh
+          configure_git_auth "${GH_TOKEN}"
+
+          HAS_CHANGESETS="$(
+            node --input-type=module -e '
+              import readChangesets from "@changesets/read";
+              const changesets = await readChangesets(process.cwd());
+              const hasNonEmpty = changesets.some((c) => c.releases.length > 0);
+              process.stdout.write(hasNonEmpty ? "true" : "false");
+            '
+          )"
+
+          NEEDS_PUBLISH="false"
+          if [[ "${HAS_CHANGESETS}" == "false" ]]; then
+            VERSION="$(node --print 'require("./package.json").version')"
+            RELEASE_TAG="v${VERSION}"
+            MAJOR_TAG="${RELEASE_TAG%%.*}"
+
+            TAG_COMMIT="$(resolve_remote_tag_commit "${RELEASE_TAG}")"
+            if [[ -z "${TAG_COMMIT}" ]]; then
+              NEEDS_PUBLISH="true"
+            elif ! gh release view "${RELEASE_TAG}" >/dev/null 2>&1; then
+              NEEDS_PUBLISH="true"
+            elif [[ "${RELEASE_TAG}" != *-* ]]; then
+              MAJOR_COMMIT="$(resolve_remote_tag_commit "${MAJOR_TAG}")"
+              if [[ "${MAJOR_COMMIT}" != "${TAG_COMMIT}" ]]; then
+                NEEDS_PUBLISH="true"
+              fi
+            fi
+          fi
+
+          {
+            echo "has-changesets=${HAS_CHANGESETS}"
+            echo "needs-publish=${NEEDS_PUBLISH}"
+          } >> "${GITHUB_OUTPUT}"
+
+  version:
+    if: >-
+      github.repository == 'cloudflare/cf-action' &&
+      github.ref == 'refs/heads/main' &&
+      needs.verify.outputs.has-changesets == 'true'
     needs: verify
-    name: Release
+    name: Version Packages PR
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    permissions:
+      contents: write
+      pull-requests: write
+      issues: read
+    steps:
+      - name: Checkout Repo
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+
+      - name: Setup Node.js
+        uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: "24"
+
+      - name: Install modules
+        run: npm ci
+
+      - name: Mint Release App Token
+        id: app-token
+        if: vars.RELEASE_APP_CLIENT_ID != ''
+        uses: actions/create-github-app-token@f418cff399f7aef4c2f0ad47e25ca7a6abbdd6fc # v3.4.0
+        with:
+          client-id: ${{ vars.RELEASE_APP_CLIENT_ID }}
+          private-key: ${{ secrets.RELEASE_APP_PRIVATE_KEY }}
+          permission-contents: write
+          permission-pull-requests: write
+          permission-issues: read
+
+      - name: Create or Update Version Packages PR
+        uses: changesets/action@ae32849d5ba541f9ae29e40e22a623bc13562f51 # v2.1.2
+        with:
+          github-token: ${{ steps.app-token.outputs.token || github.token }}
+
+  publish:
+    if: >-
+      github.repository == 'cloudflare/cf-action' &&
+      github.ref == 'refs/heads/main' &&
+      needs.verify.outputs.needs-publish == 'true'
+    needs: verify
+    name: Publish Release
     runs-on: ubuntu-latest
     timeout-minutes: 15
     environment: release
     permissions:
       contents: write
-      pull-requests: write
-      issues: read
     steps:
       - name: Checkout Repo
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -70,28 +165,17 @@ jobs:
       - name: Install modules
         run: npm ci
 
-      - name: Create Version PR or Push Compiled Version Tag
-        id: changesets
-        uses: changesets/action@ae32849d5ba541f9ae29e40e22a623bc13562f51 # v2.1.2
-        with:
-          github-token: ${{ github.token }}
-          # scripts/release.sh compiles, smoke-tests, tags with `changeset git-tag`,
-          # pushes refs/tags/vX.Y.Z, and verifies the remote tag contains dist/index.mjs
-          # before signaling publication. GitHub Releases are created separately via
-          # `gh release create --verify-tag` so a failed tag push can never lock an
-          # immutable release onto uncompiled main.
-          create-github-releases: false
-          push-git-tags: false
-          publish-script: npm run release
+      - name: Compile and Push Signed Version Tag
+        run: ./scripts/release.sh
+        env:
+          GH_TOKEN: ${{ github.token }}
 
       - name: Create Immutable GitHub Release
-        if: steps.changesets.outputs.published == 'true'
         run: ./scripts/create-github-release.sh
         env:
           GH_TOKEN: ${{ github.token }}
 
       - name: Update Floating Major Tag
-        if: steps.changesets.outputs.published == 'true'
         run: ./scripts/update-major-tag.sh
         env:
           GITHUB_TOKEN: ${{ github.token }}
