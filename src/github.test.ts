@@ -3,17 +3,19 @@ import * as github from "@actions/github";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import {
 	buildDeployDashboardUrl,
+	buildDeployEnvironmentName,
 	buildPreviewDashboardUrl,
 	buildPreviewEnvironmentName,
-	buildProductionEnvironmentName,
 	createGitHubDeployment,
 	deactivatePreviewDeployments,
 	formatPreviewCommentBody,
+	isProductionMode,
 	markPreviewCommentDeleted,
 	upsertPreviewComment,
 	writeDeploySummary,
 	writePreviewDeletedSummary,
 	writePreviewSummary,
+	writeVersionSummary,
 } from "./github";
 
 vi.mock("@actions/core", () => ({
@@ -116,6 +118,7 @@ describe("github helpers", () => {
 			githubToken: "gh-token",
 			environment: "preview/pr-42",
 			isProduction: false,
+			isTransient: true,
 			description: "Cloudflare Worker Preview",
 			environmentUrl: "https://pr-42.api.workers.dev",
 			logUrl: "https://dash.cloudflare.com/log",
@@ -143,6 +146,31 @@ describe("github helpers", () => {
 		);
 	});
 
+	it("creates non-production, non-transient GitHub Deployments for staging deploys", async () => {
+		octokit.rest.repos.createDeployment.mockResolvedValue({
+			status: 201,
+			data: { id: 100 },
+		});
+		octokit.rest.repos.createDeploymentStatus.mockResolvedValue({});
+
+		await createGitHubDeployment({
+			githubToken: "gh-token",
+			environment: "staging",
+			isProduction: false,
+			isTransient: false,
+			description: "Cloudflare Worker",
+			environmentUrl: "https://staging.example.workers.dev",
+		});
+
+		expect(octokit.rest.repos.createDeployment).toHaveBeenCalledWith(
+			expect.objectContaining({
+				environment: "staging",
+				production_environment: false,
+				transient_environment: false,
+			}),
+		);
+	});
+
 	it("handles 403 permission errors gracefully but warns on 403 rate limits", async () => {
 		octokit.rest.repos.createDeployment.mockRejectedValueOnce(
 			Object.assign(new Error("Resource not accessible by integration"), {
@@ -155,6 +183,7 @@ describe("github helpers", () => {
 				githubToken: "gh-token",
 				environment: "production",
 				isProduction: true,
+				isTransient: false,
 				description: "Cloudflare Worker",
 			}),
 		).resolves.toBeUndefined();
@@ -176,6 +205,7 @@ describe("github helpers", () => {
 			githubToken: "gh-token",
 			environment: "production",
 			isProduction: true,
+			isTransient: false,
 			description: "Cloudflare Worker",
 		});
 
@@ -196,6 +226,7 @@ describe("github helpers", () => {
 			githubToken: "gh-token",
 			environment: "production",
 			isProduction: true,
+			isTransient: false,
 			description: "Cloudflare Worker",
 			environmentUrl: "javascript:alert(1)",
 			logUrl: "ftp://example.com/log",
@@ -210,13 +241,33 @@ describe("github helpers", () => {
 		);
 	});
 
-	it("scopes deployment environment names per worker when worker is specified", () => {
+	it("scopes deployment environment names per worker and mode", () => {
 		expect(buildPreviewEnvironmentName("pr-42")).toBe("preview/pr-42");
 		expect(buildPreviewEnvironmentName("pr-42", "api")).toBe(
 			"preview/api/pr-42",
 		);
-		expect(buildProductionEnvironmentName()).toBe("production");
-		expect(buildProductionEnvironmentName("api")).toBe("production/api");
+		expect(buildPreviewEnvironmentName("pr-42", undefined, "staging")).toBe(
+			"preview/staging/pr-42",
+		);
+		expect(buildPreviewEnvironmentName("pr-42", "api", "staging")).toBe(
+			"preview/api/staging/pr-42",
+		);
+
+		expect(buildDeployEnvironmentName()).toBe("production");
+		expect(buildDeployEnvironmentName("api")).toBe("production/api");
+		expect(buildDeployEnvironmentName(undefined, "production")).toBe(
+			"production",
+		);
+		expect(buildDeployEnvironmentName("api", "production")).toBe(
+			"production/api",
+		);
+		expect(buildDeployEnvironmentName(undefined, "staging")).toBe("staging");
+		expect(buildDeployEnvironmentName("api", "staging")).toBe("staging/api");
+
+		expect(isProductionMode()).toBe(true);
+		expect(isProductionMode("production")).toBe(true);
+		expect(isProductionMode("Production")).toBe(true);
+		expect(isProductionMode("staging")).toBe(false);
 	});
 
 	it("deactivates active preview deployments across pages and stops at already-inactive deployments", async () => {
@@ -448,6 +499,137 @@ describe("github helpers", () => {
 		expect(octokit.rest.issues.createComment).not.toHaveBeenCalled();
 	});
 
+	it("scopes sticky PR comments and deletion cleanup by mode", async () => {
+		octokit.paginate.iterator.mockReturnValueOnce(asyncPages([[]]));
+		octokit.rest.issues.createComment.mockResolvedValue({});
+
+		await upsertPreviewComment({
+			githubToken: "gh-token",
+			prNumber: 42,
+			workerName: "api-us",
+			mode: "us",
+			previewName: "pr-42",
+			previewUrl: "https://pr-42.api-us.workers.dev",
+		});
+
+		expect(octokit.rest.issues.createComment).toHaveBeenCalledWith(
+			expect.objectContaining({
+				issue_number: 42,
+				body: expect.stringContaining(
+					"<!-- cf-action-preview worker=api-us mode=us preview=pr-42 -->",
+				),
+			}),
+		);
+		expect(octokit.rest.issues.createComment).toHaveBeenCalledWith(
+			expect.objectContaining({
+				body: expect.stringContaining("| **Mode** | `us` |"),
+			}),
+		);
+
+		// Deleting mode=us only updates the mode=us comment, leaving mode=eu and unscoped comments intact.
+		vi.clearAllMocks();
+		octokit.paginate.iterator.mockReturnValueOnce(
+			asyncPages([
+				[
+					{
+						id: 20,
+						user: { type: "Bot", login: "github-actions[bot]" },
+						body: formatPreviewCommentBody({
+							workerName: "api",
+							previewName: "pr-42",
+							previewUrl: "https://pr-42.api.workers.dev",
+						}),
+					},
+					{
+						id: 21,
+						user: { type: "Bot", login: "github-actions[bot]" },
+						body: formatPreviewCommentBody({
+							workerName: "api-eu",
+							mode: "eu",
+							previewName: "pr-42",
+							previewUrl: "https://pr-42.api-eu.workers.dev",
+						}),
+					},
+					{
+						id: 22,
+						user: { type: "Bot", login: "github-actions[bot]" },
+						body: formatPreviewCommentBody({
+							workerName: "api-us",
+							mode: "us",
+							previewName: "pr-42",
+							previewUrl: "https://pr-42.api-us.workers.dev",
+						}),
+					},
+				],
+			]),
+		);
+		octokit.rest.issues.updateComment.mockResolvedValue({});
+
+		await markPreviewCommentDeleted({
+			githubToken: "gh-token",
+			prNumber: 42,
+			mode: "us",
+			previewName: "pr-42",
+		});
+
+		expect(octokit.rest.issues.updateComment).toHaveBeenCalledTimes(1);
+		expect(octokit.rest.issues.updateComment).toHaveBeenCalledWith(
+			expect.objectContaining({
+				comment_id: 22,
+				body: expect.stringContaining(
+					"<!-- cf-action-preview worker=api-us mode=us preview=pr-42 -->",
+				),
+			}),
+		);
+		expect(octokit.rest.issues.updateComment).toHaveBeenCalledWith(
+			expect.objectContaining({
+				body: expect.stringContaining(
+					"Preview `pr-42` (mode `us`) has been deleted.",
+				),
+			}),
+		);
+
+		// Deleting unscoped comment leaves mode-scoped comments untouched.
+		vi.clearAllMocks();
+		octokit.paginate.iterator.mockReturnValueOnce(
+			asyncPages([
+				[
+					{
+						id: 20,
+						user: { type: "Bot", login: "github-actions[bot]" },
+						body: formatPreviewCommentBody({
+							workerName: "api",
+							previewName: "pr-42",
+							previewUrl: "https://pr-42.api.workers.dev",
+						}),
+					},
+					{
+						id: 21,
+						user: { type: "Bot", login: "github-actions[bot]" },
+						body: formatPreviewCommentBody({
+							workerName: "api-eu",
+							mode: "eu",
+							previewName: "pr-42",
+							previewUrl: "https://pr-42.api-eu.workers.dev",
+						}),
+					},
+				],
+			]),
+		);
+		octokit.rest.issues.updateComment.mockResolvedValue({});
+
+		await markPreviewCommentDeleted({
+			githubToken: "gh-token",
+			prNumber: 42,
+			previewName: "pr-42",
+		});
+
+		expect(octokit.rest.issues.updateComment).toHaveBeenCalledTimes(1);
+		expect(octokit.rest.issues.updateComment).toHaveBeenCalledWith(
+			expect.objectContaining({ comment_id: 20 }),
+		);
+	});
+
 	it("sanitizes HTML comment markers, Markdown table cells, and non-HTTP URLs", () => {
 		const body = formatPreviewCommentBody({
 			workerName: "api --> <b>x</b>|y`z",
@@ -501,22 +683,46 @@ describe("github helpers", () => {
 				},
 				"api",
 			);
-			await writeDeploySummary({
-				type: "deploy",
-				worker_name: "api",
-				version_id: "v1",
-				targets: ["https://api.workers.dev"],
-			});
+			await writeDeploySummary(
+				{
+					type: "deploy",
+					worker_name: "api",
+					version_id: "v1",
+					targets: ["https://api.workers.dev"],
+				},
+				"api",
+				undefined,
+				"staging",
+			);
+			await writeVersionSummary(
+				{
+					type: "version-upload",
+					worker_name: "api",
+					version_id: "v2",
+				},
+				"api",
+				"staging",
+			);
 			await writePreviewDeletedSummary({
 				previewName: "pr-42",
 				workerName: "api",
+				mode: "staging",
 				alreadyDeleted: true,
 			});
 
-			expect(core.summary.addRaw).toHaveBeenCalledTimes(3);
-			expect(core.summary.write).toHaveBeenCalledTimes(3);
+			expect(core.summary.addRaw).toHaveBeenCalledTimes(4);
+			expect(core.summary.write).toHaveBeenCalledTimes(4);
+			expect(vi.mocked(core.summary.addRaw).mock.calls[1][0]).toContain(
+				"| **Mode** | `staging` |",
+			);
 			expect(vi.mocked(core.summary.addRaw).mock.calls[2][0]).toContain(
+				"| **Mode** | `staging` |",
+			);
+			expect(vi.mocked(core.summary.addRaw).mock.calls[3][0]).toContain(
 				"Already deleted",
+			);
+			expect(vi.mocked(core.summary.addRaw).mock.calls[3][0]).toContain(
+				"| **Mode** | `staging` |",
 			);
 		} finally {
 			if (prevSummary === undefined) {

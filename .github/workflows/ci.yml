@@ -149,6 +149,35 @@ jobs:
           test "$PREVIEW_NAME" = "pr-42"
           grep -q "/workers/workers/cf-action-test-worker/previews/pr-42" <<< "$COMMAND_OUTPUT"
 
+      - name: Dry-run deploy with mode input
+        id: dry-run-mode-deploy
+        uses: ./ # zizmor: ignore[self-repository]
+        with:
+          working-directory: ./src/test/fixtures/worker
+          mode: staging
+          command: deploy --dry-run
+          github-token: ""
+
+      - name: Dry-run previews delete with mode input
+        id: dry-run-mode-preview-delete
+        uses: ./ # zizmor: ignore[self-repository]
+        with:
+          working-directory: ./src/test/fixtures/worker
+          mode: staging
+          command: previews delete pr-42 --dry-run
+          github-token: ""
+
+      - name: Verify mode dry-run outputs
+        shell: bash
+        env:
+          DEPLOY_WORKER_NAME: ${{ steps.dry-run-mode-deploy.outputs.worker-name }}
+          DELETE_WORKER_NAME: ${{ steps.dry-run-mode-preview-delete.outputs.worker-name }}
+          DELETE_COMMAND_OUTPUT: ${{ steps.dry-run-mode-preview-delete.outputs.command-output }}
+        run: |
+          test "$DEPLOY_WORKER_NAME" = "cf-action-test-worker-staging"
+          test "$DELETE_WORKER_NAME" = "cf-action-test-worker-staging"
+          grep -q "/workers/workers/cf-action-test-worker-staging/previews/pr-42" <<< "$DELETE_COMMAND_OUTPUT"
+
       - name: Dry-run deploy with explicit cf-version and secrets
         id: dry-run-explicit
         uses: ./ # zizmor: ignore[self-repository]

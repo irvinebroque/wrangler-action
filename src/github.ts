@@ -75,23 +75,76 @@ function formatMarkdownLink(label: string, url: string): string {
 export function buildPreviewEnvironmentName(
 	previewName: string,
 	workerName?: string,
+	mode?: string,
 ): string {
-	return workerName
-		? `preview/${workerName}/${previewName}`
-		: `preview/${previewName}`;
+	const segments = ["preview"];
+	if (workerName) {
+		segments.push(workerName);
+	}
+	if (mode) {
+		segments.push(mode);
+	}
+	segments.push(previewName);
+	return segments.join("/");
 }
 
-export function buildProductionEnvironmentName(workerName?: string): string {
-	return workerName ? `production/${workerName}` : "production";
+export function buildDeployEnvironmentName(
+	workerName?: string,
+	mode?: string,
+): string {
+	const base = mode || "production";
+	return workerName ? `${base}/${workerName}` : base;
 }
+
+export function isProductionMode(mode?: string): boolean {
+	return !mode || mode.toLowerCase() === "production";
+}
+
+const COMMENT_MARKER_REGEX =
+	/<!-- cf-action-preview worker=([a-zA-Z0-9._/-]+)(?: mode=([a-zA-Z0-9._/-]+))? preview=([a-zA-Z0-9._/-]+) -->/g;
 
 function commentMarker(
 	workerName: string | undefined,
 	previewName: string,
+	mode?: string,
 ): string {
 	const safeWorker = sanitizeMarkerValue(workerName || "default");
 	const safePreview = sanitizeMarkerValue(previewName);
+	if (mode) {
+		const safeMode = sanitizeMarkerValue(mode);
+		return `<!-- cf-action-preview worker=${safeWorker} mode=${safeMode} preview=${safePreview} -->`;
+	}
 	return `<!-- cf-action-preview worker=${safeWorker} preview=${safePreview} -->`;
+}
+
+function findMatchingMarker(
+	body: string,
+	params: { workerName?: string; previewName: string; mode?: string },
+): string | undefined {
+	const safeWorker = params.workerName
+		? sanitizeMarkerValue(params.workerName)
+		: undefined;
+	const safeMode = params.mode ? sanitizeMarkerValue(params.mode) : undefined;
+	const safePreview = sanitizeMarkerValue(params.previewName);
+
+	for (const match of body.matchAll(COMMENT_MARKER_REGEX)) {
+		const [fullMarker, markerWorker, markerMode, markerPreview] = match;
+		if (markerPreview !== safePreview) {
+			continue;
+		}
+		if (safeWorker !== undefined && markerWorker !== safeWorker) {
+			continue;
+		}
+		if (safeMode !== undefined) {
+			if (markerMode !== safeMode) {
+				continue;
+			}
+		} else if (markerMode !== undefined) {
+			continue;
+		}
+		return fullMarker;
+	}
+	return undefined;
 }
 
 function isBotComment(comment: {
@@ -179,6 +232,7 @@ export async function createGitHubDeployment(params: {
 	githubToken?: string;
 	environment: string;
 	isProduction: boolean;
+	isTransient: boolean;
 	description: string;
 	environmentUrl?: string;
 	logUrl?: string;
@@ -198,7 +252,7 @@ export async function createGitHubDeployment(params: {
 			required_contexts: [],
 			environment: params.environment,
 			production_environment: params.isProduction,
-			transient_environment: !params.isProduction,
+			transient_environment: params.isTransient,
 			description: params.description,
 		});
 
@@ -243,6 +297,7 @@ export async function deactivatePreviewDeployments(params: {
 	githubToken?: string;
 	previewName: string;
 	workerName?: string;
+	mode?: string;
 }): Promise<void> {
 	if (!params.githubToken) {
 		return;
@@ -250,6 +305,7 @@ export async function deactivatePreviewDeployments(params: {
 	const environment = buildPreviewEnvironmentName(
 		params.previewName,
 		params.workerName,
+		params.mode,
 	);
 	const octokit: Octokit = github.getOctokit(params.githubToken);
 	const { owner, repo } = github.context.repo;
@@ -306,6 +362,7 @@ export async function deactivatePreviewDeployments(params: {
 
 export function formatPreviewCommentBody(params: {
 	workerName?: string;
+	mode?: string;
 	previewName: string;
 	previewUrl?: string;
 	deploymentUrl?: string;
@@ -315,6 +372,9 @@ export function formatPreviewCommentBody(params: {
 	const rows: string[] = [];
 	if (params.workerName) {
 		rows.push(`| **Worker** | ${formatInlineCode(params.workerName)} |`);
+	}
+	if (params.mode) {
+		rows.push(`| **Mode** | ${formatInlineCode(params.mode)} |`);
 	}
 	rows.push(`| **Preview** | ${formatInlineCode(params.previewName)} |`);
 	if (params.previewUrl) {
@@ -335,7 +395,7 @@ export function formatPreviewCommentBody(params: {
 	}
 
 	return [
-		commentMarker(params.workerName, params.previewName),
+		commentMarker(params.workerName, params.previewName, params.mode),
 		"## Cloudflare Worker Preview",
 		"",
 		"| | |",
@@ -348,6 +408,7 @@ export async function upsertPreviewComment(params: {
 	githubToken?: string;
 	prNumber?: number;
 	workerName?: string;
+	mode?: string;
 	previewName: string;
 	previewUrl?: string;
 	deploymentUrl?: string;
@@ -358,7 +419,11 @@ export async function upsertPreviewComment(params: {
 	}
 	const octokit: Octokit = github.getOctokit(params.githubToken);
 	const { owner, repo } = github.context.repo;
-	const marker = commentMarker(params.workerName, params.previewName);
+	const marker = commentMarker(
+		params.workerName,
+		params.previewName,
+		params.mode,
+	);
 	const body = formatPreviewCommentBody({
 		...params,
 		commit: shortCommit(),
@@ -429,6 +494,7 @@ export async function markPreviewCommentDeleted(params: {
 	githubToken?: string;
 	prNumber?: number;
 	workerName?: string;
+	mode?: string;
 	previewName: string;
 }): Promise<void> {
 	if (!params.githubToken || !params.prNumber) {
@@ -436,10 +502,9 @@ export async function markPreviewCommentDeleted(params: {
 	}
 	const octokit: Octokit = github.getOctokit(params.githubToken);
 	const { owner, repo } = github.context.repo;
-	const safePreview = sanitizeMarkerValue(params.previewName);
 
 	try {
-		const matching: Array<{ id: number; body?: string }> = [];
+		const matching: Array<{ id: number; marker: string }> = [];
 		for await (const { data: comments } of octokit.paginate.iterator(
 			octokit.rest.issues.listComments,
 			{
@@ -453,30 +518,26 @@ export async function markPreviewCommentDeleted(params: {
 				if (!c.body || !isBotComment(c)) {
 					continue;
 				}
-				const isMatch = params.workerName
-					? c.body.includes(
-							commentMarker(params.workerName, params.previewName),
-						)
-					: c.body.includes("<!-- cf-action-preview ") &&
-						c.body.includes(` preview=${safePreview} -->`);
-				if (isMatch) {
-					matching.push({ id: c.id, body: c.body });
+				const marker = findMatchingMarker(c.body, {
+					workerName: params.workerName,
+					previewName: params.previewName,
+					mode: params.mode,
+				});
+				if (marker) {
+					matching.push({ id: c.id, marker });
 				}
 			}
 		}
 
 		for (const comment of matching) {
-			const markerMatch = comment.body?.match(
-				/<!-- cf-action-preview worker=[a-zA-Z0-9._/-]+ preview=[a-zA-Z0-9._/-]+ -->/,
-			);
-			const marker =
-				markerMatch?.[0] ??
-				commentMarker(params.workerName, params.previewName);
+			const deletedMessage = params.mode
+				? `Preview ${formatInlineCode(params.previewName)} (mode ${formatInlineCode(params.mode)}) has been deleted.`
+				: `Preview ${formatInlineCode(params.previewName)} has been deleted.`;
 			const body = [
-				marker,
+				comment.marker,
 				"## Cloudflare Worker Preview",
 				"",
-				`Preview ${formatInlineCode(params.previewName)} has been deleted.`,
+				deletedMessage,
 			].join("\n");
 			try {
 				await octokit.rest.issues.updateComment({
@@ -538,11 +599,15 @@ export async function writePreviewSummary(
 	entry: PreviewOutputEntry,
 	workerName?: string,
 	dashboardUrl?: string,
+	mode?: string,
 ): Promise<void> {
 	const rows: [string, string][] = [];
 	const resolvedWorker = entry.worker_name || workerName;
 	if (resolvedWorker) {
 		rows.push(["Worker", formatInlineCode(resolvedWorker)]);
+	}
+	if (mode) {
+		rows.push(["Mode", formatInlineCode(mode)]);
 	}
 	rows.push(["Preview", formatInlineCode(entry.preview_name)]);
 	if (entry.preview_urls?.[0]) {
@@ -561,11 +626,15 @@ export async function writeDeploySummary(
 	entry: DeployOutputEntry,
 	workerName?: string,
 	dashboardUrl?: string,
+	mode?: string,
 ): Promise<void> {
 	const rows: [string, string][] = [];
 	const resolvedWorker = entry.worker_name || workerName;
 	if (resolvedWorker) {
 		rows.push(["Worker", formatInlineCode(resolvedWorker)]);
+	}
+	if (mode) {
+		rows.push(["Mode", formatInlineCode(mode)]);
 	}
 	if (entry.targets && entry.targets.length > 0) {
 		rows.push(["URL", entry.targets.map(formatSafeUrl).join("<br>")]);
@@ -585,11 +654,15 @@ export async function writeDeploySummary(
 export async function writeVersionSummary(
 	entry: VersionUploadOutputEntry,
 	workerName?: string,
+	mode?: string,
 ): Promise<void> {
 	const rows: [string, string][] = [];
 	const resolvedWorker = entry.worker_name || workerName;
 	if (resolvedWorker) {
 		rows.push(["Worker", formatInlineCode(resolvedWorker)]);
+	}
+	if (mode) {
+		rows.push(["Mode", formatInlineCode(mode)]);
 	}
 	if (entry.version_id) {
 		rows.push(["Version ID", formatInlineCode(entry.version_id)]);
@@ -603,11 +676,15 @@ export async function writeVersionSummary(
 export async function writePreviewDeletedSummary(params: {
 	previewName: string;
 	workerName?: string;
+	mode?: string;
 	alreadyDeleted: boolean;
 }): Promise<void> {
 	const rows: [string, string][] = [];
 	if (params.workerName) {
 		rows.push(["Worker", formatInlineCode(params.workerName)]);
+	}
+	if (params.mode) {
+		rows.push(["Mode", formatInlineCode(params.mode)]);
 	}
 	rows.push(["Preview", formatInlineCode(params.previewName)]);
 	rows.push(["Status", params.alreadyDeleted ? "Already deleted" : "Deleted"]);

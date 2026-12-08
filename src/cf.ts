@@ -40,6 +40,9 @@ const VALUE_FLAGS = new Set([
 	"--preview-name",
 	"--secrets-file",
 	"--mode",
+	"-m",
+	"--profile",
+	"--event-code",
 	"--tag",
 	"--message",
 	"--dispatch-namespace",
@@ -182,27 +185,72 @@ export function parseSecretsInput(raw: string): string[] {
 		.filter(Boolean);
 }
 
+interface PositionalToken {
+	value: string;
+	index: number;
+	afterDoubleDash: boolean;
+}
+
+function getPositionalTokens(args: string[]): PositionalToken[] {
+	const tokens: PositionalToken[] = [];
+	for (let i = 0; i < args.length; i++) {
+		const token = args[i];
+		if (token === "--") {
+			for (let j = i + 1; j < args.length; j++) {
+				tokens.push({ value: args[j], index: j, afterDoubleDash: true });
+			}
+			break;
+		}
+		if (token.startsWith("-")) {
+			if (!token.includes("=") && VALUE_FLAGS.has(token)) {
+				i++;
+			}
+			continue;
+		}
+		tokens.push({ value: token, index: i, afterDoubleDash: false });
+	}
+	return tokens;
+}
+
 export function classifyCommand(args: string[]): CommandMode {
-	if (args[0] === "deploy") {
+	const subcommands = getPositionalTokens(args).filter(
+		(token) => !token.afterDoubleDash,
+	);
+	if (subcommands[0]?.value === "deploy") {
 		return "deploy";
 	}
-	if (args[0] === "previews" && args[1] === "deploy") {
+	if (
+		subcommands[0]?.value === "previews" &&
+		subcommands[1]?.value === "deploy"
+	) {
 		return "preview-deploy";
 	}
-	if (args[0] === "previews" && args[1] === "delete") {
+	if (
+		subcommands[0]?.value === "previews" &&
+		subcommands[1]?.value === "delete"
+	) {
 		return "preview-delete";
 	}
-	if (args[0] === "workers" && args[1] === "versions" && args[2] === "create") {
+	if (
+		subcommands[0]?.value === "workers" &&
+		subcommands[1]?.value === "versions" &&
+		subcommands[2]?.value === "create"
+	) {
 		return "version-upload";
 	}
 	return "custom";
 }
 
 export function supportsWorkerFlag(args: string[]): boolean {
+	const subcommands = getPositionalTokens(args).filter(
+		(token) => !token.afterDoubleDash,
+	);
 	return (
-		args[0] === "deploy" ||
-		args[0] === "workers" ||
-		(args[0] === "previews" && (args[1] === "deploy" || args[1] === "delete"))
+		subcommands[0]?.value === "deploy" ||
+		subcommands[0]?.value === "workers" ||
+		(subcommands[0]?.value === "previews" &&
+			(subcommands[1]?.value === "deploy" ||
+				subcommands[1]?.value === "delete"))
 	);
 }
 
@@ -213,12 +261,16 @@ export function supportsSecretsFile(mode: CommandMode): boolean {
 }
 
 export function hasFlag(args: string[], names: string[]): boolean {
-	for (const arg of args) {
+	for (let i = 0; i < args.length; i++) {
+		const arg = args[i];
 		if (arg === "--") {
 			break;
 		}
 		if (names.some((name) => arg === name || arg.startsWith(`${name}=`))) {
 			return true;
+		}
+		if (!arg.includes("=") && VALUE_FLAGS.has(arg)) {
+			i++;
 		}
 	}
 	return false;
@@ -228,20 +280,19 @@ export function getPositionalAfter(
 	args: string[],
 	subcommandLength: number,
 ): string | undefined {
-	for (let i = subcommandLength; i < args.length; i++) {
-		const token = args[i];
-		if (token === "--") {
-			return args[i + 1];
-		}
-		if (token.startsWith("-")) {
-			if (!token.includes("=") && VALUE_FLAGS.has(token)) {
-				i++;
-			}
-			continue;
-		}
-		return token;
-	}
-	return undefined;
+	const tokens = getPositionalTokens(args);
+	return tokens[subcommandLength]?.value;
+}
+
+export function getSubcommandInsertIndex(
+	args: string[],
+	subcommandLength: number,
+): number {
+	const subcommands = getPositionalTokens(args).filter(
+		(token) => !token.afterDoubleDash,
+	);
+	const lastSubcommand = subcommands[subcommandLength - 1];
+	return lastSubcommand ? lastSubcommand.index + 1 : subcommandLength;
 }
 
 export function getFlagValue(
@@ -260,6 +311,9 @@ export function getFlagValue(
 			if (token.startsWith(`${name}=`)) {
 				return token.slice(name.length + 1);
 			}
+		}
+		if (!token.includes("=") && VALUE_FLAGS.has(token)) {
+			i++;
 		}
 	}
 	return undefined;
@@ -304,7 +358,10 @@ export function normalizePreviewDeleteWorkerFlags(args: string[]): string[] {
 	return normalized;
 }
 
-function insertArgsBeforeDoubleDash(args: string[], extra: string[]): void {
+export function insertArgsBeforeDoubleDash(
+	args: string[],
+	extra: string[],
+): void {
 	const doubleDashIndex = args.indexOf("--");
 	if (doubleDashIndex >= 0) {
 		args.splice(doubleDashIndex, 0, ...extra);
@@ -954,7 +1011,7 @@ export async function runCf(options: RunCfOptions): Promise<CfResult> {
 			const probe = await resolveWorkerFromConfig({
 				binPath,
 				cwd: options.cwd,
-				mode: getFlagValue(args, ["--mode"]),
+				mode: getFlagValue(args, ["--mode", "-m"]),
 				env: baseEnv,
 				secretNames: options.secrets,
 				disableDelegation,

@@ -27,6 +27,9 @@ inputs:
   worker:
     description: "Worker name passed via --worker (optional; defaults to cloudflare.config.ts)"
     required: false
+  mode:
+    description: "Mode passed via --mode (evaluates cloudflare.config.ts with ctx.mode and scopes GitHub Deployment environments)"
+    required: false
   preview-name:
     description: "Preview name for pull request previews (defaults to pr-<number> on pull_request events, or the current CI/Git branch)"
     required: false

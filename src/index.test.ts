@@ -63,6 +63,7 @@ function baseInputs(overrides: Partial<ActionInputs> = {}): ActionInputs {
 		workingDirectory: "",
 		cfVersion: "",
 		worker: "",
+		mode: "",
 		previewName: "",
 		secrets: [],
 		githubToken: "gh-token",
@@ -387,7 +388,7 @@ describe("resolveExecutionPlan", () => {
 	});
 
 	it.each(["--help", "-f", "foo bar", "foo\nbar"])(
-		"rejects option-injection or whitespace values in worker and preview-name: %s",
+		"rejects option-injection or whitespace values in worker, mode, and preview-name: %s",
 		(badValue) => {
 			expect(() =>
 				resolveExecutionPlan(
@@ -396,6 +397,13 @@ describe("resolveExecutionPlan", () => {
 					{},
 				),
 			).toThrow(/Invalid "worker" input/);
+			expect(() =>
+				resolveExecutionPlan(
+					baseInputs({ mode: badValue }),
+					{ eventName: "push", payload: {} },
+					{},
+				),
+			).toThrow(/Invalid "mode" input/);
 			expect(() =>
 				resolveExecutionPlan(
 					baseInputs({ previewName: badValue }),
@@ -415,6 +423,171 @@ describe("resolveExecutionPlan", () => {
 			).toThrow(/Invalid "preview-name" input/);
 		},
 	);
+
+	it("forwards mode across automatic lifecycle events and explicit commands without duplicating", () => {
+		expect(
+			resolveExecutionPlan(
+				baseInputs({ mode: "staging", worker: "api" }),
+				{ eventName: "push", payload: {} },
+				{},
+			),
+		).toEqual({
+			skip: false,
+			mode: "deploy",
+			cfMode: "staging",
+			args: ["deploy", "--worker", "api", "--mode", "staging"],
+			worker: "api",
+			isDryRun: false,
+		});
+
+		const prPayload = {
+			action: "opened",
+			pull_request: {
+				number: 17,
+				head: { repo: { full_name: "org/repo" } },
+			},
+			repository: { full_name: "org/repo" },
+		};
+		expect(
+			resolveExecutionPlan(
+				baseInputs({ mode: "staging" }),
+				{ eventName: "pull_request", payload: prPayload },
+				{},
+			),
+		).toEqual({
+			skip: false,
+			mode: "preview-deploy",
+			cfMode: "staging",
+			args: [
+				"previews",
+				"deploy",
+				"--preview-name",
+				"pr-17",
+				"--mode",
+				"staging",
+			],
+			previewName: "pr-17",
+			worker: undefined,
+			isDryRun: false,
+		});
+
+		expect(
+			resolveExecutionPlan(
+				baseInputs({ mode: "staging" }),
+				{
+					eventName: "pull_request",
+					payload: { ...prPayload, action: "closed" },
+				},
+				{},
+			),
+		).toEqual({
+			skip: false,
+			mode: "preview-delete",
+			cfMode: "staging",
+			args: ["previews", "delete", "pr-17", "--force", "--mode", "staging"],
+			previewName: "pr-17",
+			worker: undefined,
+			isDryRun: false,
+		});
+
+		// Explicit command receives --mode before `--`, including custom commands.
+		expect(
+			resolveExecutionPlan(
+				baseInputs({
+					mode: "staging",
+					command: "previews delete --force -- pr-17",
+				}),
+				{ eventName: "workflow_dispatch", payload: {} },
+				{},
+			),
+		).toEqual({
+			skip: false,
+			mode: "preview-delete",
+			cfMode: "staging",
+			args: [
+				"previews",
+				"delete",
+				"--force",
+				"--mode",
+				"staging",
+				"--",
+				"pr-17",
+			],
+			previewName: "pr-17",
+			worker: undefined,
+			isDryRun: false,
+		});
+
+		expect(
+			resolveExecutionPlan(
+				baseInputs({ mode: "staging", command: "d1 list" }),
+				{ eventName: "workflow_dispatch", payload: {} },
+				{},
+			),
+		).toEqual({
+			skip: false,
+			mode: "custom",
+			cfMode: "staging",
+			args: ["d1", "list", "--mode", "staging"],
+			previewName: undefined,
+			worker: undefined,
+			isDryRun: false,
+		});
+
+		// Explicit --mode / -m in command takes precedence and is never duplicated.
+		expect(
+			resolveExecutionPlan(
+				baseInputs({ mode: "staging", command: "deploy -m canary" }),
+				{ eventName: "workflow_dispatch", payload: {} },
+				{},
+			),
+		).toEqual({
+			skip: false,
+			mode: "deploy",
+			cfMode: "canary",
+			args: ["deploy", "-m", "canary"],
+			previewName: undefined,
+			worker: undefined,
+			isDryRun: false,
+		});
+
+		// Leading global --mode before subcommand preserves classification and preview-name insertion.
+		expect(
+			resolveExecutionPlan(
+				baseInputs({
+					previewName: "feat-x",
+					command: "--mode staging previews delete --force",
+				}),
+				{ eventName: "workflow_dispatch", payload: {} },
+				{},
+			),
+		).toEqual({
+			skip: false,
+			mode: "preview-delete",
+			cfMode: "staging",
+			args: ["--mode", "staging", "previews", "delete", "feat-x", "--force"],
+			previewName: "feat-x",
+			worker: undefined,
+			isDryRun: false,
+		});
+
+		// --help / --version do not receive --mode injection.
+		expect(
+			resolveExecutionPlan(
+				baseInputs({ mode: "staging", command: "deploy --help" }),
+				{ eventName: "workflow_dispatch", payload: {} },
+				{},
+			),
+		).toEqual({
+			skip: false,
+			mode: "deploy",
+			cfMode: undefined,
+			args: ["deploy", "--help"],
+			previewName: undefined,
+			worker: undefined,
+			isDryRun: false,
+		});
+	});
 
 	it("compares repo IDs, matches full_name case-insensitively, and fails closed when head.repo is missing on pull_request_target", () => {
 		// Different numeric repo IDs -> treated as fork even if full_name omitted
@@ -1043,6 +1216,206 @@ describe("run()", () => {
 			expect.objectContaining({
 				previewName: "pr-42",
 				workerName: "config-worker",
+				alreadyDeleted: false,
+			}),
+		);
+	});
+
+	it("scopes deploy GitHub Deployments and summaries by mode (from input or command flag)", async () => {
+		inputs.mode = "staging";
+		inputs.worker = "api";
+		vi.mocked(cf.runCf).mockResolvedValue({
+			exitCode: 0,
+			stdout: "ok",
+			stderr: "",
+			entries: [
+				{
+					type: "deploy",
+					worker_name: "api-staging",
+					version_id: "ver-1",
+					targets: ["https://api-staging.workers.dev"],
+				},
+			],
+		});
+
+		await run();
+
+		expect(cf.runCf).toHaveBeenCalledWith(
+			expect.objectContaining({
+				args: ["deploy", "--worker", "api", "--mode", "staging"],
+			}),
+		);
+		expect(gh.createGitHubDeployment).toHaveBeenCalledWith(
+			expect.objectContaining({
+				environment: "staging/api",
+				isProduction: false,
+				isTransient: false,
+			}),
+		);
+		expect(gh.writeDeploySummary).toHaveBeenCalledWith(
+			expect.objectContaining({ worker_name: "api-staging" }),
+			"api-staging",
+			expect.any(String),
+			"staging",
+		);
+
+		// Explicit `command: deploy --mode staging` without `mode:` input also reports staging, not production.
+		vi.clearAllMocks();
+		inputs.mode = "";
+		inputs.worker = "";
+		inputs.command = "deploy --mode staging";
+		vi.mocked(cf.runCf).mockResolvedValue({
+			exitCode: 0,
+			stdout: "ok",
+			stderr: "",
+			entries: [
+				{
+					type: "deploy",
+					worker_name: "api-staging",
+					version_id: "ver-2",
+					targets: ["https://api-staging.workers.dev"],
+				},
+			],
+		});
+
+		await run();
+
+		expect(gh.createGitHubDeployment).toHaveBeenCalledWith(
+			expect.objectContaining({
+				environment: "staging",
+				isProduction: false,
+				isTransient: false,
+			}),
+		);
+
+		// Explicit `mode: production` marks deployment as production_environment: true.
+		vi.clearAllMocks();
+		inputs.mode = "production";
+		inputs.command = "";
+		vi.mocked(cf.runCf).mockResolvedValue({
+			exitCode: 0,
+			stdout: "ok",
+			stderr: "",
+			entries: [
+				{
+					type: "deploy",
+					worker_name: "api",
+					version_id: "ver-3",
+					targets: ["https://api.workers.dev"],
+				},
+			],
+		});
+
+		await run();
+
+		expect(gh.createGitHubDeployment).toHaveBeenCalledWith(
+			expect.objectContaining({
+				environment: "production",
+				isProduction: true,
+				isTransient: false,
+			}),
+		);
+	});
+
+	it("scopes PR preview deployments, comments, and cleanup by mode", async () => {
+		inputs.mode = "staging";
+		(github.context as { eventName: string; payload: unknown }).eventName =
+			"pull_request";
+		(github.context as { eventName: string; payload: unknown }).payload = {
+			action: "opened",
+			pull_request: {
+				number: 42,
+				head: { repo: { full_name: "org/repo" } },
+			},
+			repository: { full_name: "org/repo" },
+		};
+
+		vi.mocked(cf.runCf).mockResolvedValue({
+			exitCode: 0,
+			stdout: "",
+			stderr: "",
+			entries: [
+				{
+					type: "preview",
+					worker_name: "api-staging",
+					preview_id: "prev-1",
+					preview_name: "pr-42",
+					preview_slug: "pr-42",
+					preview_urls: ["https://pr-42.api-staging.workers.dev"],
+					deployment_id: "dep-1",
+					deployment_urls: [],
+				},
+			],
+		});
+
+		await run();
+
+		expect(gh.createGitHubDeployment).toHaveBeenCalledWith(
+			expect.objectContaining({
+				environment: "preview/staging/pr-42",
+				isProduction: false,
+				isTransient: true,
+			}),
+		);
+		expect(gh.upsertPreviewComment).toHaveBeenCalledWith(
+			expect.objectContaining({
+				prNumber: 42,
+				workerName: "api-staging",
+				mode: "staging",
+				previewName: "pr-42",
+			}),
+		);
+		expect(gh.writePreviewSummary).toHaveBeenCalledWith(
+			expect.objectContaining({ preview_name: "pr-42" }),
+			"api-staging",
+			expect.any(String),
+			"staging",
+		);
+
+		vi.clearAllMocks();
+		(github.context as { eventName: string; payload: unknown }).payload = {
+			action: "closed",
+			pull_request: {
+				number: 42,
+				head: { repo: { full_name: "org/repo" } },
+			},
+			repository: { full_name: "org/repo" },
+		};
+		vi.mocked(cf.runCf).mockResolvedValue({
+			exitCode: 0,
+			stdout: "",
+			stderr: "",
+			entries: [],
+			resolvedWorker: "api-staging",
+		});
+
+		await run();
+
+		expect(cf.runCf).toHaveBeenCalledWith(
+			expect.objectContaining({
+				args: ["previews", "delete", "pr-42", "--force", "--mode", "staging"],
+			}),
+		);
+		expect(gh.deactivatePreviewDeployments).toHaveBeenCalledWith(
+			expect.objectContaining({
+				previewName: "pr-42",
+				workerName: undefined,
+				mode: "staging",
+			}),
+		);
+		expect(gh.markPreviewCommentDeleted).toHaveBeenCalledWith(
+			expect.objectContaining({
+				prNumber: 42,
+				previewName: "pr-42",
+				workerName: undefined,
+				mode: "staging",
+			}),
+		);
+		expect(gh.writePreviewDeletedSummary).toHaveBeenCalledWith(
+			expect.objectContaining({
+				previewName: "pr-42",
+				workerName: "api-staging",
+				mode: "staging",
 				alreadyDeleted: false,
 			}),
 		);

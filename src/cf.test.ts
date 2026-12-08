@@ -25,6 +25,7 @@ import {
 	DEFAULT_CF_VERSION,
 	getFlagValue,
 	getPositionalAfter,
+	getSubcommandInsertIndex,
 	hasFlag,
 	isPreviewNotFound,
 	maskSecretValue,
@@ -116,6 +117,13 @@ describe("command helpers", () => {
 
 	it("classifies commands and flag support", () => {
 		expect(classifyCommand(["deploy"])).toBe("deploy");
+		expect(classifyCommand(["--mode", "staging", "deploy"])).toBe("deploy");
+		expect(classifyCommand(["-m", "staging", "previews", "deploy"])).toBe(
+			"preview-deploy",
+		);
+		expect(
+			classifyCommand(["--mode=staging", "previews", "delete", "pr-1"]),
+		).toBe("preview-delete");
 		expect(classifyCommand(["previews", "deploy"])).toBe("preview-deploy");
 		expect(classifyCommand(["previews", "delete", "pr-1"])).toBe(
 			"preview-delete",
@@ -123,12 +131,21 @@ describe("command helpers", () => {
 		expect(classifyCommand(["workers", "versions", "create"])).toBe(
 			"version-upload",
 		);
+		expect(
+			classifyCommand(["--mode", "staging", "workers", "versions", "create"]),
+		).toBe("version-upload");
+		expect(classifyCommand(["--", "deploy"])).toBe("custom");
 		expect(classifyCommand(["d1", "list"])).toBe("custom");
 
 		expect(supportsWorkerFlag(["deploy"])).toBe(true);
+		expect(supportsWorkerFlag(["--mode", "staging", "deploy"])).toBe(true);
 		expect(supportsWorkerFlag(["previews", "delete"])).toBe(true);
+		expect(supportsWorkerFlag(["-m", "staging", "previews", "delete"])).toBe(
+			true,
+		);
 		expect(supportsWorkerFlag(["workers", "delete"])).toBe(true);
 		expect(supportsWorkerFlag(["d1", "list"])).toBe(false);
+		expect(supportsWorkerFlag(["--", "deploy"])).toBe(false);
 
 		expect(supportsSecretsFile("deploy")).toBe(true);
 		expect(supportsSecretsFile("preview-deploy")).toBe(true);
@@ -144,7 +161,33 @@ describe("command helpers", () => {
 		expect(
 			getPositionalAfter(["previews", "deploy", "--worker", "api"], 2),
 		).toBeUndefined();
+		expect(
+			getPositionalAfter(["previews", "delete", "-m", "staging", "pr-42"], 2),
+		).toBe("pr-42");
+		expect(
+			getPositionalAfter(
+				["--mode", "staging", "previews", "delete", "--force"],
+				2,
+			),
+		).toBeUndefined();
+		expect(
+			getSubcommandInsertIndex(
+				["--mode", "staging", "previews", "delete", "--force"],
+				2,
+			),
+		).toBe(4);
 		expect(getFlagValue(["deploy", "--worker=web"], ["--worker"])).toBe("web");
+		expect(getFlagValue(["deploy", "-m", "staging"], ["--mode", "-m"])).toBe(
+			"staging",
+		);
+		expect(getFlagValue(["deploy", "-m=staging"], ["--mode", "-m"])).toBe(
+			"staging",
+		);
+		// Flag-like values belonging to another value flag are not treated as flags.
+		expect(hasFlag(["deploy", "--message", "--mode"], ["--mode"])).toBe(false);
+		expect(
+			getFlagValue(["deploy", "--message", "--mode"], ["--mode"]),
+		).toBeUndefined();
 		// Flags after `--` are positional arguments, not options.
 		expect(
 			hasFlag(["previews", "delete", "--", "--worker"], ["--worker"]),
@@ -782,6 +825,16 @@ process.exit(1);
 			hasGhToken: true,
 			doNotTrack: null,
 		});
+
+		// Also verify short -m alias forwards --mode to the config probe.
+		const shortResult = await runCf({
+			args: ["previews", "delete", "pr-42", "--force", "-m", "canary"],
+			cwd: dir,
+			apiToken: "cf-secret-token",
+			env: { ...process.env, RUNNER_TEMP: tempRoot },
+		});
+		expect(shortResult.exitCode).toBe(0);
+		expect(shortResult.resolvedWorker).toBe("my-worker-canary");
 	});
 
 	it("skips config probe and normalizes --script-name to --worker on previews delete", async () => {

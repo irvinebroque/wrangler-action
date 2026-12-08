@@ -6,7 +6,9 @@ import {
 	classifyCommand,
 	getFlagValue,
 	getPositionalAfter,
+	getSubcommandInsertIndex,
 	hasFlag,
+	insertArgsBeforeDoubleDash,
 	isPreviewNotFound,
 	maskSecretValue,
 	parseSecretsInput,
@@ -22,11 +24,12 @@ import {
 } from "./cf";
 import {
 	buildDeployDashboardUrl,
+	buildDeployEnvironmentName,
 	buildPreviewDashboardUrl,
 	buildPreviewEnvironmentName,
-	buildProductionEnvironmentName,
 	createGitHubDeployment,
 	deactivatePreviewDeployments,
+	isProductionMode,
 	markPreviewCommentDeleted,
 	upsertPreviewComment,
 	writeDeploySummary,
@@ -42,6 +45,7 @@ export interface ActionInputs {
 	workingDirectory: string;
 	cfVersion: string;
 	worker: string;
+	mode: string;
 	previewName: string;
 	secrets: string[];
 	githubToken: string;
@@ -53,6 +57,7 @@ export type ExecutionPlan =
 	| {
 			skip: false;
 			mode: CommandMode;
+			cfMode?: string;
 			args: string[];
 			previewName?: string;
 			worker?: string;
@@ -84,6 +89,7 @@ export function readInputs(): ActionInputs {
 		workingDirectory: core.getInput("working-directory").trim(),
 		cfVersion: core.getInput("cf-version").trim(),
 		worker: core.getInput("worker").trim(),
+		mode: core.getInput("mode").trim(),
 		previewName: core.getInput("preview-name").trim(),
 		secrets: parseSecretsInput(core.getInput("secrets")),
 		githubToken: core.getInput("github-token"),
@@ -177,6 +183,7 @@ export function resolveExecutionPlan(
 	env: NodeJS.ProcessEnv = process.env,
 ): ExecutionPlan {
 	const workerInput = validateCliValue("worker", inputs.worker);
+	const modeInput = validateCliValue("mode", inputs.mode);
 	const previewNameInput = validateCliValue("preview-name", inputs.previewName);
 	const isPr =
 		ctx.eventName === "pull_request" || ctx.eventName === "pull_request_target";
@@ -193,25 +200,31 @@ export function resolveExecutionPlan(
 		const mode = classifyCommand(args);
 
 		if (
+			modeInput &&
+			!hasFlag(args, ["--mode", "-m", "--help", "-h", "--version", "-v"])
+		) {
+			insertArgsBeforeDoubleDash(args, ["--mode", modeInput]);
+		}
+		if (
 			workerInput &&
 			supportsWorkerFlag(args) &&
 			!hasFlag(args, ["--worker", "--script-name", "--worker-id"])
 		) {
-			args.push("--worker", workerInput);
+			insertArgsBeforeDoubleDash(args, ["--worker", workerInput]);
 		}
 		if (
 			previewNameInput &&
 			mode === "preview-deploy" &&
 			!hasFlag(args, ["--preview-name"])
 		) {
-			args.push("--preview-name", previewNameInput);
+			insertArgsBeforeDoubleDash(args, ["--preview-name", previewNameInput]);
 		}
 		if (
 			previewNameInput &&
 			mode === "preview-delete" &&
 			!getPositionalAfter(args, 2)
 		) {
-			args.splice(2, 0, previewNameInput);
+			args.splice(getSubcommandInsertIndex(args, 2), 0, previewNameInput);
 		}
 
 		const previewName =
@@ -226,10 +239,12 @@ export function resolveExecutionPlan(
 			getFlagValue(args, ["--worker", "--script-name", "--worker-id"]) ||
 			workerInput ||
 			undefined;
+		const cfMode = getFlagValue(args, ["--mode", "-m"]) || undefined;
 
 		return {
 			skip: false,
 			mode,
+			cfMode,
 			args,
 			previewName,
 			worker,
@@ -267,9 +282,13 @@ export function resolveExecutionPlan(
 		if (workerInput) {
 			args.push("--worker", workerInput);
 		}
+		if (modeInput) {
+			args.push("--mode", modeInput);
+		}
 		return {
 			skip: false,
 			mode: "preview-delete",
+			cfMode: modeInput || undefined,
 			args,
 			previewName,
 			worker: workerInput || undefined,
@@ -287,9 +306,13 @@ export function resolveExecutionPlan(
 		if (workerInput) {
 			args.push("--worker", workerInput);
 		}
+		if (modeInput) {
+			args.push("--mode", modeInput);
+		}
 		return {
 			skip: false,
 			mode: "preview-deploy",
+			cfMode: modeInput || undefined,
 			args,
 			previewName,
 			worker: workerInput || undefined,
@@ -301,9 +324,13 @@ export function resolveExecutionPlan(
 	if (workerInput) {
 		args.push("--worker", workerInput);
 	}
+	if (modeInput) {
+		args.push("--mode", modeInput);
+	}
 	return {
 		skip: false,
 		mode: "deploy",
+		cfMode: modeInput || undefined,
 		args,
 		worker: workerInput || undefined,
 		isDryRun: false,
@@ -383,6 +410,7 @@ export async function run(): Promise<void> {
 			JSON.stringify({
 				eventName: github.context.eventName,
 				mode: plan.mode,
+				cfMode: plan.cfMode,
 				args: plan.args,
 				cwd,
 				cfVersion: inputs.cfVersion || "auto",
@@ -465,13 +493,20 @@ export async function run(): Promise<void> {
 						environment: buildPreviewEnvironmentName(
 							previewEntry.preview_name,
 							plan.worker,
+							plan.cfMode,
 						),
 						isProduction: false,
+						isTransient: true,
 						description: "Cloudflare Worker Preview",
 						environmentUrl: previewUrl,
 						logUrl: dashboardUrl,
 					}),
-					writePreviewSummary(previewEntry, workerName, dashboardUrl),
+					writePreviewSummary(
+						previewEntry,
+						workerName,
+						dashboardUrl,
+						plan.cfMode,
+					),
 				];
 				if (inputs.comment && prNumber) {
 					tasks.push(
@@ -479,6 +514,7 @@ export async function run(): Promise<void> {
 							githubToken: inputs.githubToken || undefined,
 							prNumber,
 							workerName,
+							mode: plan.cfMode,
 							previewName: previewEntry.preview_name,
 							previewUrl,
 							deploymentUrl: previewDeploymentUrl,
@@ -507,13 +543,19 @@ export async function run(): Promise<void> {
 				await awaitTasks([
 					createGitHubDeployment({
 						githubToken: inputs.githubToken || undefined,
-						environment: buildProductionEnvironmentName(plan.worker),
-						isProduction: true,
+						environment: buildDeployEnvironmentName(plan.worker, plan.cfMode),
+						isProduction: isProductionMode(plan.cfMode),
+						isTransient: false,
 						description: "Cloudflare Worker",
 						environmentUrl: deploymentUrl,
 						logUrl: dashboardUrl,
 					}),
-					writeDeploySummary(deployEntry, workerName, dashboardUrl),
+					writeDeploySummary(
+						deployEntry,
+						workerName,
+						dashboardUrl,
+						plan.cfMode,
+					),
 				]);
 			}
 			return;
@@ -526,7 +568,7 @@ export async function run(): Promise<void> {
 			setOutputIfPresent("version-id", versionEntry.version_id);
 
 			if (!plan.isDryRun) {
-				await writeVersionSummary(versionEntry, workerName);
+				await writeVersionSummary(versionEntry, workerName, plan.cfMode);
 			}
 			return;
 		}
@@ -542,10 +584,12 @@ export async function run(): Promise<void> {
 						githubToken: inputs.githubToken || undefined,
 						previewName: plan.previewName,
 						workerName: plan.worker,
+						mode: plan.cfMode,
 					}),
 					writePreviewDeletedSummary({
 						previewName: plan.previewName,
 						workerName,
+						mode: plan.cfMode,
 						alreadyDeleted,
 					}),
 				];
@@ -555,6 +599,7 @@ export async function run(): Promise<void> {
 							githubToken: inputs.githubToken || undefined,
 							prNumber,
 							workerName: plan.worker,
+							mode: plan.cfMode,
 							previewName: plan.previewName,
 						}),
 					);
