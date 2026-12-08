@@ -13,11 +13,43 @@ concurrency:
   cancel-in-progress: false
 
 jobs:
+  verify:
+    if: ${{ github.repository == 'cloudflare/cf-action' }}
+    name: Verify
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    permissions:
+      contents: read
+    steps:
+      - name: Checkout Repo
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Setup Node.js
+        uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: "24"
+
+      - name: Install modules
+        run: npm ci
+
+      - name: Typecheck
+        run: npm run typecheck
+
+      - name: Unit Tests
+        run: npm run test
+
+      - name: Check Formatting
+        run: npm run check
+
   release:
     if: ${{ github.repository == 'cloudflare/cf-action' }}
+    needs: verify
     name: Release
     runs-on: ubuntu-latest
     timeout-minutes: 15
+    environment: release
     permissions:
       contents: write
       pull-requests: write
@@ -38,27 +70,28 @@ jobs:
       - name: Install modules
         run: npm ci
 
-      - name: Typecheck
-        run: npm run typecheck
-
-      - name: Unit Tests
-        run: npm run test
-
-      - name: Create Version PR or Publish Immutable Release
+      - name: Create Version PR or Push Compiled Version Tag
         id: changesets
         uses: changesets/action@ae32849d5ba541f9ae29e40e22a623bc13562f51 # v2.1.2
         with:
           github-token: ${{ github.token }}
-          # Changesets owns the final immutable GitHub release. The custom publish
-          # script compiles, smoke-tests, and creates the local version tag before
-          # Changesets pushes the compiled tag via transient git CLI auth and
-          # publishes the release.
-          create-github-releases: true
-          push-with-git-cli: true
+          # scripts/release.sh compiles, smoke-tests, tags with `changeset git-tag`,
+          # pushes refs/tags/vX.Y.Z, and verifies the remote tag contains dist/index.mjs
+          # before signaling publication. GitHub Releases are created separately via
+          # `gh release create --verify-tag` so a failed tag push can never lock an
+          # immutable release onto uncompiled main.
+          create-github-releases: false
+          push-git-tags: false
           publish-script: npm run release
+
+      - name: Create Immutable GitHub Release
+        if: steps.changesets.outputs.published == 'true'
+        run: ./scripts/create-github-release.sh
+        env:
+          GH_TOKEN: ${{ github.token }}
 
       - name: Update Floating Major Tag
         if: steps.changesets.outputs.published == 'true'
         run: ./scripts/update-major-tag.sh
         env:
-          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          GITHUB_TOKEN: ${{ github.token }}

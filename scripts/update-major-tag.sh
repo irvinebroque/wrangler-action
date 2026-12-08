@@ -14,10 +14,17 @@ fi
 # Pass transient GitHub credentials via git config env vars rather than
 # persisting credentials in .git/config or exposing tokens in argv.
 if [[ -n "${GITHUB_TOKEN:-}" ]]; then
+  SERVER_URL="${GITHUB_SERVER_URL:-https://github.com}"
+  SERVER_URL="${SERVER_URL%/}"
   BASIC_AUTH="$(printf 'x-access-token:%s' "${GITHUB_TOKEN}" | base64 | tr -d '\n')"
-  export GIT_CONFIG_COUNT=1
-  export GIT_CONFIG_KEY_0="http.https://github.com/.extraheader"
-  export GIT_CONFIG_VALUE_0="AUTHORIZATION: basic ${BASIC_AUTH}"
+  if [[ "${GITHUB_ACTIONS:-}" == "true" ]]; then
+    printf '::add-mask::%s\n' "${BASIC_AUTH}"
+  fi
+  export GIT_CONFIG_COUNT=2
+  export GIT_CONFIG_KEY_0="http.${SERVER_URL}/.extraheader"
+  export GIT_CONFIG_VALUE_0=""
+  export GIT_CONFIG_KEY_1="http.${SERVER_URL}/.extraheader"
+  export GIT_CONFIG_VALUE_1="AUTHORIZATION: basic ${BASIC_AUTH}"
 fi
 
 # Verify the immutable version tag was pushed to origin and contains the bundle
