@@ -598,7 +598,8 @@ export async function run(): Promise<void> {
 						markPreviewCommentDeleted({
 							githubToken: inputs.githubToken || undefined,
 							prNumber,
-							workerName: plan.worker,
+							workerName,
+							allowDefaultWorkerFallback: !plan.worker,
 							mode: plan.cfMode,
 							previewName: plan.previewName,
 						}),

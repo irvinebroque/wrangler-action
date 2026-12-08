@@ -1209,7 +1209,8 @@ describe("run()", () => {
 			expect.objectContaining({
 				prNumber: 42,
 				previewName: "pr-42",
-				workerName: undefined,
+				workerName: "config-worker",
+				allowDefaultWorkerFallback: true,
 			}),
 		);
 		expect(gh.writePreviewDeletedSummary).toHaveBeenCalledWith(
@@ -1407,7 +1408,8 @@ describe("run()", () => {
 			expect.objectContaining({
 				prNumber: 42,
 				previewName: "pr-42",
-				workerName: undefined,
+				workerName: "api-staging",
+				allowDefaultWorkerFallback: true,
 				mode: "staging",
 			}),
 		);

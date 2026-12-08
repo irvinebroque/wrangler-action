@@ -299,24 +299,37 @@ export function getFlagValue(
 	args: string[],
 	names: string[],
 ): string | undefined {
+	let matched: string | undefined;
 	for (let i = 0; i < args.length; i++) {
 		const token = args[i];
 		if (token === "--") {
 			break;
 		}
+		let handled = false;
 		for (const name of names) {
 			if (token === name) {
-				return args[i + 1];
+				const next = args[i + 1];
+				if (next !== undefined && !next.startsWith("-")) {
+					matched = next;
+					i++;
+				} else {
+					matched = undefined;
+				}
+				handled = true;
+				break;
 			}
 			if (token.startsWith(`${name}=`)) {
-				return token.slice(name.length + 1);
+				const value = token.slice(name.length + 1);
+				matched = value && !value.startsWith("-") ? value : undefined;
+				handled = true;
+				break;
 			}
 		}
-		if (!token.includes("=") && VALUE_FLAGS.has(token)) {
+		if (!handled && !token.includes("=") && VALUE_FLAGS.has(token)) {
 			i++;
 		}
 	}
-	return undefined;
+	return matched;
 }
 
 /**

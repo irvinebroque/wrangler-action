@@ -119,7 +119,12 @@ function commentMarker(
 
 function findMatchingMarker(
 	body: string,
-	params: { workerName?: string; previewName: string; mode?: string },
+	params: {
+		workerName?: string;
+		allowDefaultWorkerFallback?: boolean;
+		previewName: string;
+		mode?: string;
+	},
 ): string | undefined {
 	const safeWorker = params.workerName
 		? sanitizeMarkerValue(params.workerName)
@@ -132,7 +137,11 @@ function findMatchingMarker(
 		if (markerPreview !== safePreview) {
 			continue;
 		}
-		if (safeWorker !== undefined && markerWorker !== safeWorker) {
+		if (
+			safeWorker !== undefined &&
+			markerWorker !== safeWorker &&
+			!(params.allowDefaultWorkerFallback && markerWorker === "default")
+		) {
 			continue;
 		}
 		if (safeMode !== undefined) {
@@ -494,6 +503,7 @@ export async function markPreviewCommentDeleted(params: {
 	githubToken?: string;
 	prNumber?: number;
 	workerName?: string;
+	allowDefaultWorkerFallback?: boolean;
 	mode?: string;
 	previewName: string;
 }): Promise<void> {
@@ -520,6 +530,7 @@ export async function markPreviewCommentDeleted(params: {
 				}
 				const marker = findMatchingMarker(c.body, {
 					workerName: params.workerName,
+					allowDefaultWorkerFallback: params.allowDefaultWorkerFallback,
 					previewName: params.previewName,
 					mode: params.mode,
 				});

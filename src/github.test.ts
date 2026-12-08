@@ -630,6 +630,99 @@ describe("github helpers", () => {
 		);
 	});
 
+	it("scopes preview deletion comments by resolved worker with optional legacy default fallback", async () => {
+		octokit.paginate.iterator.mockReturnValueOnce(
+			asyncPages([
+				[
+					{
+						id: 30,
+						user: { type: "Bot", login: "github-actions[bot]" },
+						body: formatPreviewCommentBody({
+							workerName: "api-worker",
+							previewName: "pr-42",
+							previewUrl: "https://pr-42.api-worker.workers.dev",
+						}),
+					},
+					{
+						id: 31,
+						user: { type: "Bot", login: "github-actions[bot]" },
+						body: formatPreviewCommentBody({
+							workerName: "web-worker",
+							previewName: "pr-42",
+							previewUrl: "https://pr-42.web-worker.workers.dev",
+						}),
+					},
+					{
+						id: 32,
+						user: { type: "Bot", login: "github-actions[bot]" },
+						body: formatPreviewCommentBody({
+							previewName: "pr-42",
+							previewUrl: "https://pr-42.legacy.workers.dev",
+						}),
+					},
+				],
+			]),
+		);
+		octokit.rest.issues.updateComment.mockResolvedValue({});
+
+		await markPreviewCommentDeleted({
+			githubToken: "gh-token",
+			prNumber: 42,
+			workerName: "api-worker",
+			allowDefaultWorkerFallback: true,
+			previewName: "pr-42",
+		});
+
+		expect(octokit.rest.issues.updateComment).toHaveBeenCalledTimes(2);
+		expect(octokit.rest.issues.updateComment).toHaveBeenCalledWith(
+			expect.objectContaining({ comment_id: 30 }),
+		);
+		expect(octokit.rest.issues.updateComment).toHaveBeenCalledWith(
+			expect.objectContaining({ comment_id: 32 }),
+		);
+		expect(octokit.rest.issues.updateComment).not.toHaveBeenCalledWith(
+			expect.objectContaining({ comment_id: 31 }),
+		);
+
+		// Without fallback (explicit worker input), legacy worker=default comments stay untouched.
+		vi.clearAllMocks();
+		octokit.paginate.iterator.mockReturnValueOnce(
+			asyncPages([
+				[
+					{
+						id: 30,
+						user: { type: "Bot", login: "github-actions[bot]" },
+						body: formatPreviewCommentBody({
+							workerName: "api-worker",
+							previewName: "pr-42",
+						}),
+					},
+					{
+						id: 32,
+						user: { type: "Bot", login: "github-actions[bot]" },
+						body: formatPreviewCommentBody({
+							previewName: "pr-42",
+						}),
+					},
+				],
+			]),
+		);
+		octokit.rest.issues.updateComment.mockResolvedValue({});
+
+		await markPreviewCommentDeleted({
+			githubToken: "gh-token",
+			prNumber: 42,
+			workerName: "api-worker",
+			allowDefaultWorkerFallback: false,
+			previewName: "pr-42",
+		});
+
+		expect(octokit.rest.issues.updateComment).toHaveBeenCalledTimes(1);
+		expect(octokit.rest.issues.updateComment).toHaveBeenCalledWith(
+			expect.objectContaining({ comment_id: 30 }),
+		);
+	});
+
 	it("sanitizes HTML comment markers, Markdown table cells, and non-HTTP URLs", () => {
 		const body = formatPreviewCommentBody({
 			workerName: "api --> <b>x</b>|y`z",

@@ -188,6 +188,28 @@ describe("command helpers", () => {
 		expect(
 			getFlagValue(["deploy", "--message", "--mode"], ["--mode"]),
 		).toBeUndefined();
+		// Missing values before another flag are ignored, and repeated flags use last-wins.
+		expect(
+			getFlagValue(
+				["previews", "delete", "pr-42", "--mode", "--force"],
+				["--mode", "-m"],
+			),
+		).toBeUndefined();
+		expect(
+			getFlagValue(["deploy", "--mode=-bad"], ["--mode", "-m"]),
+		).toBeUndefined();
+		expect(
+			getFlagValue(
+				["deploy", "--mode", "staging", "--mode", "production"],
+				["--mode", "-m"],
+			),
+		).toBe("production");
+		expect(
+			getFlagValue(
+				["deploy", "--mode", "staging", "--mode", "--dry-run"],
+				["--mode", "-m"],
+			),
+		).toBeUndefined();
 		// Flags after `--` are positional arguments, not options.
 		expect(
 			hasFlag(["previews", "delete", "--", "--worker"], ["--worker"]),
