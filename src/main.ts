@@ -140,7 +140,7 @@ export function validateCliValue(name: string, value: string): string {
 	if (!value) {
 		return "";
 	}
-	if (value.startsWith("-") || /[\s\x00-\x1f\x7f]/.test(value)) {
+	if (value.startsWith("-") || /[\s\p{Cc}]/u.test(value)) {
 		throw new Error(
 			`Invalid "${name}" input "${value}": must not start with "-" or contain whitespace or control characters.`,
 		);

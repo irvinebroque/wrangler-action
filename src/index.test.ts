@@ -1,6 +1,6 @@
 import * as core from "@actions/core";
 import * as github from "@actions/github";
-import { beforeEach, describe, expect, it, vi } from "vitest";
+import { beforeEach, describe, expect, it, vi } from "vite-plus/test";
 import * as cf from "./cf";
 import * as gh from "./github";
 import {
@@ -33,7 +33,7 @@ vi.mock("@actions/github", () => ({
 }));
 
 vi.mock("./cf", async (importOriginal) => {
-	const actual = await importOriginal<typeof import("./cf")>();
+	const actual = await importOriginal<typeof cf>();
 	return {
 		...actual,
 		runCf: vi.fn(),
@@ -41,7 +41,7 @@ vi.mock("./cf", async (importOriginal) => {
 });
 
 vi.mock("./github", async (importOriginal) => {
-	const actual = await importOriginal<typeof import("./github")>();
+	const actual = await importOriginal<typeof gh>();
 	return {
 		...actual,
 		createGitHubDeployment: vi.fn(),
@@ -657,8 +657,12 @@ describe("run()", () => {
 		vi.mocked(core.getInput).mockImplementation((name) => inputs[name] ?? "");
 		vi.mocked(core.getBooleanInput).mockImplementation((name) => {
 			const val = inputs[name] ?? "";
-			if (val === "true" || val === "True" || val === "TRUE") return true;
-			if (val === "false" || val === "False" || val === "FALSE") return false;
+			if (val === "true" || val === "True" || val === "TRUE") {
+				return true;
+			}
+			if (val === "false" || val === "False" || val === "FALSE") {
+				return false;
+			}
 			throw new TypeError(
 				`Input does not meet YAML 1.2 "Core Schema" specification: ${name}`,
 			);

@@ -12,7 +12,7 @@ import os from "node:os";
 import path from "node:path";
 import * as core from "@actions/core";
 import * as exec from "@actions/exec";
-import { afterEach, describe, expect, it, vi } from "vitest";
+import { afterEach, describe, expect, it, vi } from "vite-plus/test";
 
 vi.mock("@actions/core", { spy: true });
 vi.mock("@actions/exec", { spy: true });
@@ -71,8 +71,8 @@ function seedFakeCf(rootDir: string, scriptBody: string): string {
 }
 
 afterEach(() => {
-	while (tempDirs.length > 0) {
-		rmSync(tempDirs.pop()!, { recursive: true, force: true });
+	for (const dir of tempDirs.splice(0)) {
+		rmSync(dir, { recursive: true, force: true });
 	}
 	vi.restoreAllMocks();
 	vi.clearAllMocks();
@@ -483,7 +483,10 @@ describe("packageSpecForVersion & npm install hardening", () => {
 		const execSpy = vi
 			.spyOn(exec, "exec")
 			.mockImplementationOnce(async (_cmd, _args, opts) => {
-				seedFakeCf(opts!.cwd!, "process.exit(0);\n");
+				if (!opts?.cwd) {
+					throw new Error("Expected cwd option");
+				}
+				seedFakeCf(opts.cwd, "process.exit(0);\n");
 				return 0;
 			});
 
@@ -542,7 +545,10 @@ describe("packageSpecForVersion & npm install hardening", () => {
 		vi.spyOn(core, "startGroup").mockImplementation(() => {});
 		vi.spyOn(core, "endGroup").mockImplementation(() => {});
 		vi.spyOn(exec, "exec").mockImplementationOnce(async (_cmd, _args, opts) => {
-			seedFakeCf(opts!.cwd!, "process.exit(0);\n");
+			if (!opts?.cwd) {
+				throw new Error("Expected cwd option");
+			}
+			seedFakeCf(opts.cwd, "process.exit(0);\n");
 			return 0;
 		});
 

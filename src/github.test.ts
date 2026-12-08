@@ -1,6 +1,13 @@
 import * as core from "@actions/core";
 import * as github from "@actions/github";
-import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import {
+	afterEach,
+	beforeEach,
+	describe,
+	expect,
+	it,
+	vi,
+} from "vite-plus/test";
 import {
 	buildDeployDashboardUrl,
 	buildDeployEnvironmentName,
@@ -18,12 +25,17 @@ import {
 	writeVersionSummary,
 } from "./github";
 
+const { summaryAddRaw, summaryWrite } = vi.hoisted(() => ({
+	summaryAddRaw: vi.fn(),
+	summaryWrite: vi.fn(),
+}));
+
 vi.mock("@actions/core", () => ({
 	info: vi.fn(),
 	warning: vi.fn(),
 	summary: {
-		addRaw: vi.fn(),
-		write: vi.fn(),
+		addRaw: summaryAddRaw,
+		write: summaryWrite,
 	},
 }));
 
@@ -80,8 +92,8 @@ describe("github helpers", () => {
 		vi.mocked(github.getOctokit).mockReturnValue(
 			octokit as unknown as ReturnType<typeof github.getOctokit>,
 		);
-		vi.mocked(core.summary.addRaw).mockReturnValue(core.summary);
-		vi.mocked(core.summary.write).mockResolvedValue(core.summary);
+		summaryAddRaw.mockReturnValue(core.summary);
+		summaryWrite.mockResolvedValue(core.summary);
 	});
 
 	afterEach(() => {
@@ -212,6 +224,23 @@ describe("github helpers", () => {
 		expect(core.warning).toHaveBeenCalledWith(
 			expect.stringContaining("API rate limit exceeded"),
 		);
+		expect(core.info).not.toHaveBeenCalled();
+
+		vi.clearAllMocks();
+		octokit.rest.repos.createDeployment.mockRejectedValueOnce({
+			status: 403,
+			message: "You have exceeded a secondary rate limit",
+		});
+
+		await createGitHubDeployment({
+			githubToken: "gh-token",
+			environment: "production",
+			isProduction: true,
+			isTransient: false,
+			description: "Cloudflare Worker",
+		});
+
+		expect(core.warning).toHaveBeenCalledTimes(1);
 		expect(core.info).not.toHaveBeenCalled();
 	});
 
@@ -759,7 +788,7 @@ describe("github helpers", () => {
 				worker_name: "api",
 				version_id: "v1",
 			});
-			expect(core.summary.addRaw).not.toHaveBeenCalled();
+			expect(summaryAddRaw).not.toHaveBeenCalled();
 			expect(core.warning).not.toHaveBeenCalled();
 
 			process.env.GITHUB_STEP_SUMMARY = "/tmp/step-summary.md";
@@ -803,18 +832,16 @@ describe("github helpers", () => {
 				alreadyDeleted: true,
 			});
 
-			expect(core.summary.addRaw).toHaveBeenCalledTimes(4);
-			expect(core.summary.write).toHaveBeenCalledTimes(4);
-			expect(vi.mocked(core.summary.addRaw).mock.calls[1][0]).toContain(
+			expect(summaryAddRaw).toHaveBeenCalledTimes(4);
+			expect(summaryWrite).toHaveBeenCalledTimes(4);
+			expect(summaryAddRaw.mock.calls[1][0]).toContain(
 				"| **Mode** | `staging` |",
 			);
-			expect(vi.mocked(core.summary.addRaw).mock.calls[2][0]).toContain(
+			expect(summaryAddRaw.mock.calls[2][0]).toContain(
 				"| **Mode** | `staging` |",
 			);
-			expect(vi.mocked(core.summary.addRaw).mock.calls[3][0]).toContain(
-				"Already deleted",
-			);
-			expect(vi.mocked(core.summary.addRaw).mock.calls[3][0]).toContain(
+			expect(summaryAddRaw.mock.calls[3][0]).toContain("Already deleted");
+			expect(summaryAddRaw.mock.calls[3][0]).toContain(
 				"| **Mode** | `staging` |",
 			);
 		} finally {

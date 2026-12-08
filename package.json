@@ -2,16 +2,6 @@
 	"name": "cf-action",
 	"version": "1.0.0",
 	"description": "GitHub Action for deploying Cloudflare Workers and Worker Previews with the cf CLI.",
-	"author": "Cloudflare, Inc.",
-	"license": "MIT OR Apache-2.0",
-	"bugs": {
-		"url": "https://github.com/cloudflare/cf-action/issues"
-	},
-	"homepage": "https://github.com/cloudflare/cf-action#readme",
-	"repository": {
-		"type": "git",
-		"url": "git+https://github.com/cloudflare/cf-action.git"
-	},
 	"keywords": [
 		"cf",
 		"cli",
@@ -21,18 +11,27 @@
 		"previews",
 		"typescript"
 	],
+	"homepage": "https://github.com/cloudflare/cf-action#readme",
+	"bugs": {
+		"url": "https://github.com/cloudflare/cf-action/issues"
+	},
+	"license": "MIT OR Apache-2.0",
+	"author": "Cloudflare, Inc.",
+	"repository": {
+		"type": "git",
+		"url": "git+https://github.com/cloudflare/cf-action.git"
+	},
 	"type": "module",
 	"main": "dist/index.mjs",
-	"engines": {
-		"node": ">=24"
-	},
 	"scripts": {
-		"build": "esbuild ./src/index.ts --bundle --platform=node --target=node24 --format=esm --legal-comments=inline --banner:js=\"import { createRequire as __createRequire } from 'node:module'; const require = __createRequire(import.meta.url);\" --outfile=./dist/index.mjs",
+		"build": "vp pack",
+		"check": "vp check",
+		"fix": "vp check --fix",
+		"format": "vp fmt",
+		"lint": "vp lint",
 		"release": "./scripts/release.sh",
-		"test": "vitest run",
-		"typecheck": "tsc --noEmit && tsc --noEmit -p tsconfig.workflows.json",
-		"format": "prettier --write .",
-		"check": "prettier --check ."
+		"test": "vp test run",
+		"typecheck": "tsrs --noEmit"
 	},
 	"dependencies": {
 		"@actions/core": "^3.0.1",
@@ -45,9 +44,9 @@
 		"@changesets/pre": "^3.0.1",
 		"@changesets/read": "^1.1.0",
 		"@types/node": "^24.19.4",
-		"esbuild": "^0.28.2",
-		"prettier": "^3.3.3",
-		"typescript": "^5.6.3",
-		"vitest": "^5.1.2"
+		"vite-plus": "^1.9.0"
+	},
+	"engines": {
+		"node": ">=24"
 	}
 }
