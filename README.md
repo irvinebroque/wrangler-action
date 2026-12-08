@@ -19,7 +19,7 @@ permissions:
   contents: read
 
 concurrency:
-  group: deploy-${{ github.ref }}
+  group: deploy-${{ github.event_name == 'pull_request' && format('pr-{0}', github.event.pull_request.number) || github.ref }}
   cancel-in-progress: ${{ github.event_name == 'pull_request' && github.event.action != 'closed' }}
 
 jobs:
@@ -61,7 +61,7 @@ When `command` is omitted, `cf-action` selects the right `cf` command automatica
 >
 > **Tokens, Account ID & permissions:** Scope your Cloudflare API token to the minimum required permissions (typically **Account → Workers Scripts: Edit**). Pass `account-id` as a repository variable (`${{ vars.CLOUDFLARE_ACCOUNT_ID }}`) rather than a secret—when set, it is used to build Cloudflare Dashboard links in PR comments, GitHub Deployments, and Job Summaries (if you prefer not to publish Dashboard links on public repos, omit `account-id` or keep it only in `cloudflare.config.ts`). On the GitHub side, `deployments: write` enables GitHub Deployments and `pull-requests: write` enables sticky PR comments (if omitted, `cf-action` logs a message and continues without failing your deploy). `github-token` expects `${{ github.token }}` or a GitHub App installation token (bot identity) so sticky PR comments are updated in place.
 >
-> **Pinning versions & reproducibility:** For stricter supply-chain security, pin `cloudflare/cf-action` to an immutable release tag (for example `@v1.0.0`), a full **release tag commit SHA** (not a `main` branch commit SHA, since `dist/index.mjs` is only built onto release tags), or a GitHub Actions workflow dependency lockfile (`.github/workflows/actions.lock`). Install `cf` in your project's `devDependencies` (locked by your lockfile) or pin an exact `cf-version` so CI does not dynamically install a floating `cf` range.
+> **Pinning versions & reproducibility:** For stricter supply-chain security, pin `cloudflare/cf-action` to an immutable release tag (for example `@v1.0.0`), a full **release tag commit SHA** (not a `main` branch commit SHA, since `dist/index.mjs` is only built onto release tags), or a GitHub Actions workflow dependency lockfile (`.github/workflows/actions.lock`). Install `cf` in your project's `devDependencies` (locked by your lockfile) or pin an exact `cf-version` so CI does not dynamically install a floating `cf` range—if your workflow configures a private npm registry, install `cf` in `devDependencies` because `cf-action`'s fallback installer scrubs npm credentials and custom `.npmrc` settings.
 
 ## Inputs
 
@@ -157,4 +157,5 @@ Pass any `cf` command via `command`:
    - `environment` → use `cloudflare.config.ts` modes (`command: deploy --mode staging`).
    - `vars` → declare non-secret bindings in `cloudflare.config.ts`.
    - `packageManager` → install dependencies in a prior step (`npm ci`, `pnpm install`, etc.); `cf-action` automatically detects local `cf` in `node_modules`.
+   - Multiline `command` (multiple sequential commands per step) → use a separate step for each `cf` command.
    - Legacy Cloudflare Pages (`pages deploy`) → migrate to Workers with static assets or stay on `cloudflare/wrangler-action@v4`.

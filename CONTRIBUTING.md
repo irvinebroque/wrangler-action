@@ -4,18 +4,24 @@
 
 ### Changesets
 
-Every non-trivial change to the project - those that should appear in the changelog - must be captured in a "changeset". We use the changesets tool for creating changesets, publishing versions and updating the changelog.
+Every non-trivial change to the project — those that should appear in the changelog — must be captured in a "changeset". We use the Changesets CLI for creating changesets, bumping versions, and updating the changelog.
 
-Create a changeset for the current change.
+Create a changeset for the current change:
 
-> npx changeset
-> Select which workspaces are affected by the change and whether the version requires a major, minor or patch release.
-> Update the generated changeset with a description of the change.
-> Include the generate changeset in the current commit.
-> git add ./changeset/\*.md
+```sh
+npx changeset
+```
+
+1. Select whether the change requires a major, minor, or patch release.
+2. Update the generated changeset with a clear description of the change.
+3. Include the generated changeset in the current commit:
+
+```sh
+git add .changeset/*.md
+```
 
 ### Version Packages PRs
 
-Once you merge your PR, a new Version Packages PR will be opened in the wrangler-action repo. Once that PR is merged, your change will be released. Example: https://github.com/cloudflare/wrangler-action/pull/305
+Once your PR is merged to `main`, the Release workflow opens or updates a **Version Packages** PR in `cloudflare/cf-action`. Merging that PR builds and verifies `dist/index.mjs`, publishes the immutable `vX.Y.Z` GitHub Release, and updates the floating major tag (`v1`, `v2`, etc.) for stable releases.
 
-Note: Version Packages PRs are only generated if there's been at least one PR merged with a changeset.
+Note: Version Packages PRs are only generated when at least one PR with a changeset has been merged.
