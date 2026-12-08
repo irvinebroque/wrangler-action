@@ -75,6 +75,7 @@ afterEach(() => {
 		rmSync(tempDirs.pop()!, { recursive: true, force: true });
 	}
 	vi.restoreAllMocks();
+	vi.clearAllMocks();
 });
 
 describe("splitArgs", () => {
@@ -481,7 +482,7 @@ describe("packageSpecForVersion & npm install hardening", () => {
 		const endGroupSpy = vi.spyOn(core, "endGroup").mockImplementation(() => {});
 		const execSpy = vi
 			.spyOn(exec, "exec")
-			.mockImplementation(async (_cmd, _args, opts) => {
+			.mockImplementationOnce(async (_cmd, _args, opts) => {
 				seedFakeCf(opts!.cwd!, "process.exit(0);\n");
 				return 0;
 			});
@@ -540,7 +541,7 @@ describe("packageSpecForVersion & npm install hardening", () => {
 	it("recovers when RUNNER_TEMP cache dir already exists without cf installed", async () => {
 		vi.spyOn(core, "startGroup").mockImplementation(() => {});
 		vi.spyOn(core, "endGroup").mockImplementation(() => {});
-		vi.spyOn(exec, "exec").mockImplementation(async (_cmd, _args, opts) => {
+		vi.spyOn(exec, "exec").mockImplementationOnce(async (_cmd, _args, opts) => {
 			seedFakeCf(opts!.cwd!, "process.exit(0);\n");
 			return 0;
 		});
