@@ -449,9 +449,6 @@ const SENSITIVE_NPM_ENV_KEYS = new Set([
 	"ACTIONS_ID_TOKEN_REQUEST_TOKEN",
 	"NPM_TOKEN",
 	"NODE_AUTH_TOKEN",
-	"NPM_CONFIG_USERCONFIG",
-	"NPM_CONFIG__AUTH",
-	"NPM_CONFIG__AUTHTOKEN",
 	"GITHUB_ENV",
 	"GITHUB_PATH",
 	"GITHUB_OUTPUT",
@@ -490,6 +487,7 @@ export function buildNpmInstallEnv(
 		if (
 			upper.startsWith("INPUT_") ||
 			upper.startsWith("CLOUDFLARE_") ||
+			upper.startsWith("NPM_CONFIG_") ||
 			blocked.has(upper)
 		) {
 			continue;

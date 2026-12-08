@@ -237,16 +237,12 @@ export function resolveExecutionPlan(
 		};
 	}
 
-	if (
-		ctx.eventName === "pull_request_target" &&
-		isForkPr &&
-		ctx.payload.action !== "closed"
-	) {
+	if (ctx.eventName === "pull_request_target" && isForkPr) {
 		return {
 			skip: true,
 			severity: "warning",
 			reason:
-				"Skipping automatic Cloudflare deployment on fork pull_request_target event to prevent executing untrusted code with repository secrets. Use `pull_request` for previews, or pass an explicit `command` only when running trusted base-branch code.",
+				"Skipping automatic Cloudflare action on fork pull_request_target event to prevent executing untrusted code with repository secrets. Use `pull_request` for previews, or pass an explicit `command` only when running trusted base-branch code.",
 		};
 	}
 

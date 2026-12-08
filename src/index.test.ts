@@ -270,7 +270,7 @@ describe("resolveExecutionPlan", () => {
 		});
 	});
 
-	it("allows automatic preview-delete on pull_request_target closed events", () => {
+	it("skips automatic preview-delete on fork pull_request_target closed events with a warning", () => {
 		const plan = resolveExecutionPlan(
 			baseInputs({ apiToken: "cf-token" }),
 			{
@@ -282,6 +282,29 @@ describe("resolveExecutionPlan", () => {
 						head: { repo: { full_name: "contributor/repo" } },
 					},
 					repository: { full_name: "org/repo" },
+				},
+			},
+			{},
+		);
+		expect(plan).toEqual({
+			skip: true,
+			severity: "warning",
+			reason: expect.stringContaining("pull_request_target"),
+		});
+	});
+
+	it("allows automatic preview-delete on same-repo pull_request_target closed events", () => {
+		const plan = resolveExecutionPlan(
+			baseInputs({ apiToken: "cf-token" }),
+			{
+				eventName: "pull_request_target",
+				payload: {
+					action: "closed",
+					pull_request: {
+						number: 9,
+						head: { repo: { id: 1, full_name: "org/repo" } },
+					},
+					repository: { id: 1, full_name: "org/repo" },
 				},
 			},
 			{},
