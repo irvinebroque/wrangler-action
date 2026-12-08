@@ -98,17 +98,13 @@ jobs:
             src/test/fixtures/worker/package-lock.json
 
       - name: Install dependencies
-        run: npm ci
+        run: npm ci --ignore-scripts
 
-      - name: Typecheck
-        run: npm run typecheck
+      - name: Check (format, lint, typecheck)
+        run: npm run check
 
       - name: Unit Tests
         run: npm run test
-
-      - name: Check Formatting
-        if: matrix.os == 'ubuntu-latest'
-        run: npm run check
 
       - name: Build Action
         run: npm run build
@@ -254,7 +250,7 @@ jobs:
           node-version: "24"
 
       - name: Install dependencies
-        run: npm ci
+        run: npm ci --ignore-scripts
 
       - name: Build Action
         run: npm run build

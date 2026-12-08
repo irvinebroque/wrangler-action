@@ -1,5 +1,25 @@
 # Contributing Guide
 
+## Development
+
+This repository uses [Vite+](https://viteplus.dev/) (`vite-plus` / `vp`) for formatting, type-aware linting, type checking, testing, and bundling (configured in `vite.config.ts`).
+
+Install dependencies (Node.js 24+, no install scripts required):
+
+```sh
+npm ci --ignore-scripts
+```
+
+Common commands:
+
+- `npm run check` — run formatting, type-aware lint, and TypeScript checks (`vp check`)
+- `npm run fix` — auto-fix formatting and lint issues (`vp check --fix`)
+- `npm run lint` — run type-aware Oxlint + TypeScript checks (`vp lint`)
+- `npm run format` — format files in place (`vp fmt`)
+- `npm run typecheck` — run standalone `tsrs --noEmit`
+- `npm run test` — run unit tests (`vp test run`)
+- `npm run build` — bundle the Node 24 ESM action into `dist/index.mjs` (`vp pack`)
+
 ## Releases
 
 ### Changesets
@@ -22,7 +42,7 @@ git add .changeset/*.md
 
 ### Version Packages PRs
 
-Once your PR is merged to `main`, the Release workflow runs an unprivileged `verify` job (`permissions: contents: read`) that typechecks, tests, formats, and inspects pending changesets (including Changesets prerelease state). When pending changesets exist, the `version` job (`environment: release-pr`, using `npm ci --ignore-scripts`) opens or updates a **Version Packages** PR in `cloudflare/cf-action` via the configured Release GitHub App (`vars.RELEASE_APP_CLIENT_ID` / `secrets.RELEASE_APP_PRIVATE_KEY` so CI checks trigger on the PR, falling back to `github.token`).
+Once your PR is merged to `main`, the Release workflow runs an unprivileged `verify` job (`permissions: contents: read`, using `npm ci --ignore-scripts`) that formats, lints, typechecks, tests, and inspects pending changesets (including Changesets prerelease state). When pending changesets exist, the `version` job (`environment: release-pr`, using `npm ci --ignore-scripts`) opens or updates a **Version Packages** PR in `cloudflare/cf-action` via the configured Release GitHub App (`vars.RELEASE_APP_CLIENT_ID` / `secrets.RELEASE_APP_PRIVATE_KEY` so CI checks trigger on the PR, falling back to `github.token`).
 
 When the **Version Packages** PR is merged, `verify` builds `dist/index.mjs` and uploads it with a SHA-256 checksum. The `environment: release`-gated `publish` job verifies that checksum (without running `npm ci` or executing build tooling), smoke-tests `dist/index.mjs`, creates a GitHub-signed compiled tag commit for `vX.Y.Z`, publishes the immutable GitHub Release, and updates the floating major tag (`v1`, `v2`, etc.) for stable releases. `publish` also mints the Release GitHub App token when configured so tag protection rulesets on `v*` can grant bypass solely to the Release App rather than generic `GITHUB_TOKEN`.
 

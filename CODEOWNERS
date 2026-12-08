@@ -5,7 +5,8 @@ CHANGELOG.md @cloudflare/wrangler-admins @cloudflare/banda-team
 action.yml @cloudflare/wrangler-admins @cloudflare/banda-team
 package.json @cloudflare/wrangler-admins @cloudflare/banda-team
 package-lock.json @cloudflare/wrangler-admins @cloudflare/banda-team
-tsconfig.workflows.json @cloudflare/wrangler-admins @cloudflare/banda-team
+tsconfig.json @cloudflare/wrangler-admins @cloudflare/banda-team
+vite.config.ts @cloudflare/wrangler-admins @cloudflare/banda-team
 .changeset/config.json @cloudflare/wrangler-admins @cloudflare/banda-team
 .github/workflows/ @cloudflare/wrangler-admins @cloudflare/banda-team
 .github/dependabot.yml @cloudflare/wrangler-admins @cloudflare/banda-team
