@@ -7,6 +7,8 @@ on:
   pull_request:
     branches:
       - main
+  merge_group: {}
+  workflow_dispatch: {}
 
 permissions:
   contents: read
@@ -25,18 +27,23 @@ jobs:
         with:
           persist-credentials: false
 
+      - name: Run shellcheck on scripts
+        shell: bash
+        run: shellcheck -x scripts/*.sh scripts/lib/*.sh
+
       - name: Run actionlint
         shell: bash
         run: |
           set -euo pipefail
+          # Pinned manually with SHA-256 (not tracked by Dependabot); check
+          # https://github.com/rhysd/actionlint/releases periodically and drop
+          # the `cache-mode` ignore once actionlint supports it.
           ACTIONLINT_VERSION="1.7.12"
           ACTIONLINT_SHA256="8aca8db96f1b94770f1b0d72b6dddcb1ebb8123cb3712530b08cc387b349a3d8"
           ARCHIVE="actionlint_${ACTIONLINT_VERSION}_linux_amd64.tar.gz"
           curl -fsSL "https://github.com/rhysd/actionlint/releases/download/v${ACTIONLINT_VERSION}/${ARCHIVE}" -o "${RUNNER_TEMP}/${ARCHIVE}"
           echo "${ACTIONLINT_SHA256}  ${RUNNER_TEMP}/${ARCHIVE}" | sha256sum -c -
           tar -xzf "${RUNNER_TEMP}/${ARCHIVE}" -C "${RUNNER_TEMP}" actionlint
-          # actionlint v1.7.12 predates GitHub's workflow/job `cache-mode` key;
-          # remove that ignore once actionlint adds support for `cache-mode`.
           "${RUNNER_TEMP}/actionlint" \
             -ignore 'file "dist/index\.mjs" does not exist' \
             -ignore 'unexpected key "cache-mode"'
@@ -47,6 +54,20 @@ jobs:
           advanced-security: false
           annotations: true
           strict-collection: true
+
+  dependency-review:
+    if: >-
+      github.event_name == 'pull_request' &&
+      (github.repository == 'cloudflare/cf-action' || vars.ENABLE_DEPENDENCY_REVIEW == 'true')
+    runs-on: ubuntu-slim
+    timeout-minutes: 10
+    cache-mode: none
+    concurrency:
+      group: ci-dependency-review-${{ github.ref }}
+      cancel-in-progress: true
+    steps:
+      - name: Dependency Review
+        uses: actions/dependency-review-action@bbc44d14a204704ccc493733616cd1e93a0321ec # v5.0.1
 
   test:
     strategy:
@@ -126,9 +147,10 @@ jobs:
         run: |
           test "$WORKER_NAME" = "cf-action-test-worker"
           test "$PREVIEW_NAME" = "pr-42"
-          echo "$COMMAND_OUTPUT" | grep -q "/workers/workers/cf-action-test-worker/previews/pr-42"
+          grep -q "/workers/workers/cf-action-test-worker/previews/pr-42" <<< "$COMMAND_OUTPUT"
 
       - name: Dry-run deploy with explicit cf-version and secrets
+        id: dry-run-explicit
         uses: ./ # zizmor: ignore[self-repository]
         with:
           working-directory: ./src/test/fixtures/worker
@@ -142,7 +164,19 @@ jobs:
           SECRET1: dry-run-secret-1
           SECRET2: dry-run-secret-2
 
+      - name: Verify explicit cf-version outputs and secrets cleanup
+        shell: bash
+        env:
+          WORKER_NAME: ${{ steps.dry-run-explicit.outputs.worker-name }}
+        run: |
+          test "$WORKER_NAME" = "cf-action-test-worker"
+          shopt -s nullglob
+          leaked=("${RUNNER_TEMP}"/cf-secrets-*.json)
+          test "${#leaked[@]}" -eq 0
+
       - name: Dry-run deploy with semver range cf-version
+        id: dry-run-semver
+        if: matrix.os == 'ubuntu-latest'
         uses: ./ # zizmor: ignore[self-repository]
         with:
           working-directory: ./src/test/fixtures/worker
@@ -150,17 +184,26 @@ jobs:
           command: deploy --dry-run
           github-token: ""
 
+      - name: Verify semver range dry-run outputs
+        if: matrix.os == 'ubuntu-latest'
+        shell: bash
+        env:
+          WORKER_NAME: ${{ steps.dry-run-semver.outputs.worker-name }}
+        run: |
+          test "$WORKER_NAME" = "cf-action-test-worker"
+
   preview-e2e:
     needs: [test, lint-workflows]
     if: >-
       github.event_name == 'pull_request' &&
       vars.WORKERS_PREVIEWS_LIVE == 'true' &&
-      github.event.pull_request.head.repo.full_name == github.repository &&
+      github.event.pull_request.head.repo.id == github.event.repository.id &&
       github.actor != 'dependabot[bot]' &&
       github.event.pull_request.user.login != 'dependabot[bot]'
     runs-on: ubuntu-latest
     timeout-minutes: 15
     cache-mode: none
+    environment: preview-e2e
     concurrency:
       group: ci-preview-e2e-pr-${{ github.event.pull_request.number }}
       cancel-in-progress: false
@@ -191,6 +234,7 @@ jobs:
 
       - name: Deploy Workers Preview
         id: preview
+        timeout-minutes: 5
         uses: ./ # zizmor: ignore[self-repository]
         with:
           working-directory: ./src/test/fixtures/worker
@@ -205,6 +249,7 @@ jobs:
           SECRET2: ${{ secrets.SECRET2 }}
 
       - name: Health Check Workers Preview
+        timeout-minutes: 3
         env:
           PREVIEW_URL: ${{ steps.preview.outputs.preview-url }}
         run: |
@@ -213,6 +258,7 @@ jobs:
 
       - name: Clean Up Workers Preview
         if: always() && (steps.preview.outcome == 'success' || steps.preview.outcome == 'failure' || steps.preview.outcome == 'cancelled')
+        timeout-minutes: 3
         uses: ./ # zizmor: ignore[self-repository]
         with:
           working-directory: ./src/test/fixtures/worker

@@ -30,7 +30,7 @@
 		"build": "esbuild ./src/index.ts --bundle --platform=node --target=node24 --format=esm --legal-comments=inline --banner:js=\"import { createRequire as __createRequire } from 'node:module'; const require = __createRequire(import.meta.url);\" --outfile=./dist/index.mjs",
 		"release": "./scripts/release.sh",
 		"test": "vitest run",
-		"typecheck": "tsc --noEmit",
+		"typecheck": "tsc --noEmit && tsc --noEmit -p tsconfig.workflows.json",
 		"format": "prettier --write .",
 		"check": "prettier --check ."
 	},
