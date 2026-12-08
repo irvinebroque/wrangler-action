@@ -311,7 +311,7 @@ describe("packageSpecForVersion & npm install hardening", () => {
 		expect(() => packageSpecForVersion(badSpec)).toThrow(/Invalid cf-version/);
 	});
 
-	it("scrubs Cloudflare, GitHub, runner, npm, INPUT_*, and Worker secrets from npm install env case-insensitively", () => {
+	it("scrubs Cloudflare, GitHub, workflow-command files, runner, npm, INPUT_*, and Worker secrets from npm install env case-insensitively", () => {
 		const npmEnv = buildNpmInstallEnv(
 			{
 				PATH: "/usr/bin",
@@ -320,6 +320,11 @@ describe("packageSpecForVersion & npm install hardening", () => {
 				cloudflare_api_key: "legacy-key",
 				GITHUB_TOKEN: "gh-tok",
 				GH_TOKEN: "gh-cli-tok",
+				GITHUB_ENV: "/tmp/github_env",
+				GITHUB_PATH: "/tmp/github_path",
+				GITHUB_OUTPUT: "/tmp/github_output",
+				GITHUB_STATE: "/tmp/github_state",
+				GITHUB_STEP_SUMMARY: "/tmp/github_summary",
 				ACTIONS_RUNTIME_TOKEN: "runtime-tok",
 				ACTIONS_ID_TOKEN_REQUEST_TOKEN: "oidc-tok",
 				NPM_TOKEN: "npm-tok",
@@ -334,7 +339,7 @@ describe("packageSpecForVersion & npm install hardening", () => {
 		expect(npmEnv).toEqual({ PATH: "/usr/bin" });
 	});
 
-	it("strips INPUT_* tokens from cf exec env without stripping explicit Cloudflare credentials", () => {
+	it("strips INPUT_* and Actions runner tokens from cf exec env without stripping explicit Cloudflare credentials", () => {
 		const cfEnv = buildCfExecEnv(
 			{
 				PATH: "/usr/bin",
@@ -342,6 +347,8 @@ describe("packageSpecForVersion & npm install hardening", () => {
 				"input_api-token": "in-cf-tok",
 				"INPUT_ACCOUNT-ID": "in-acct",
 				INPUT_SECRETS: "MY_SECRET",
+				ACTIONS_RUNTIME_TOKEN: "runtime-tok",
+				ACTIONS_ID_TOKEN_REQUEST_TOKEN: "oidc-tok",
 				MY_SECRET: "val",
 			},
 			{
@@ -355,6 +362,8 @@ describe("packageSpecForVersion & npm install hardening", () => {
 		expect(cfEnv["input_api-token"]).toBeUndefined();
 		expect(cfEnv["INPUT_ACCOUNT-ID"]).toBeUndefined();
 		expect(cfEnv.INPUT_SECRETS).toBeUndefined();
+		expect(cfEnv.ACTIONS_RUNTIME_TOKEN).toBeUndefined();
+		expect(cfEnv.ACTIONS_ID_TOKEN_REQUEST_TOKEN).toBeUndefined();
 		expect(cfEnv.CLOUDFLARE_API_TOKEN).toBe("cf-tok");
 		expect(cfEnv.CLOUDFLARE_ACCOUNT_ID).toBe("acct-1");
 		expect(cfEnv.CF_OUTPUT_FILE_PATH).toBe("/tmp/out.ndjson");
@@ -428,13 +437,47 @@ describe("packageSpecForVersion & npm install hardening", () => {
 		}
 	});
 
-	it("masks empty values as a no-op", () => {
+	it("masks empty values as a no-op and skips whitespace-only lines in multiline secrets", () => {
 		const setSecretSpy = vi
 			.spyOn(core, "setSecret")
 			.mockImplementation(() => {});
 		maskSecretValue("");
 		maskSecretValue(undefined);
 		expect(setSecretSpy).not.toHaveBeenCalled();
+
+		maskSecretValue("line-a\n   \n\t\nline-b");
+		expect(setSecretSpy).toHaveBeenCalledWith("line-a\n   \n\t\nline-b");
+		expect(setSecretSpy).toHaveBeenCalledWith("line-a");
+		expect(setSecretSpy).toHaveBeenCalledWith("line-b");
+		expect(setSecretSpy).not.toHaveBeenCalledWith("   ");
+		expect(setSecretSpy).not.toHaveBeenCalledWith("\t");
+		expect(setSecretSpy).toHaveBeenCalledTimes(3);
+	});
+
+	it("recovers when RUNNER_TEMP cache dir already exists without cf installed", async () => {
+		vi.spyOn(core, "startGroup").mockImplementation(() => {});
+		vi.spyOn(core, "endGroup").mockImplementation(() => {});
+		vi.spyOn(exec, "exec").mockImplementation(async (_cmd, _args, opts) => {
+			seedFakeCf(opts!.cwd!, "process.exit(0);\n");
+			return 0;
+		});
+
+		const dir = makeTempDir();
+		const tempRoot = makeTempDir("cf-runner-temp-");
+		const cacheDir = path.join(
+			tempRoot,
+			"cf-action-cli",
+			cfCacheDirName("cf@1.2.3"),
+		);
+		mkdirSync(cacheDir, { recursive: true });
+		writeFileSync(path.join(cacheDir, "stale-file"), "stale");
+
+		const resolved = await resolveCfBin(dir, "1.2.3", {
+			PATH: process.env.PATH,
+			RUNNER_TEMP: tempRoot,
+		});
+		expect(existsSync(resolved.binPath)).toBe(true);
+		expect(resolved.disableDelegation).toBe(true);
 	});
 });
 

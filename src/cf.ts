@@ -403,10 +403,11 @@ export function maskSecretValue(value: string | undefined): void {
 	}
 	core.setSecret(value);
 	// GitHub Actions masks per line, so multiline secrets (e.g. PEM keys) must
-	// also register each non-empty line.
+	// also register each non-whitespace line (skipping whitespace-only lines so
+	// we never register " " and corrupt subsequent job logs).
 	if (value.includes("\n") || value.includes("\r")) {
 		for (const line of value.split(/\r?\n/)) {
-			if (line.length > 0) {
+			if (line.trim().length > 0) {
 				core.setSecret(line);
 			}
 		}
@@ -448,6 +449,11 @@ const SENSITIVE_NPM_ENV_KEYS = new Set([
 	"ACTIONS_ID_TOKEN_REQUEST_TOKEN",
 	"NPM_TOKEN",
 	"NODE_AUTH_TOKEN",
+	"GITHUB_ENV",
+	"GITHUB_PATH",
+	"GITHUB_OUTPUT",
+	"GITHUB_STATE",
+	"GITHUB_STEP_SUMMARY",
 ]);
 
 const CF_STRIPPED_ENV_KEYS = new Set([
@@ -455,6 +461,8 @@ const CF_STRIPPED_ENV_KEYS = new Set([
 	"INPUT_API-TOKEN",
 	"INPUT_ACCOUNT-ID",
 	"INPUT_SECRETS",
+	"ACTIONS_RUNTIME_TOKEN",
+	"ACTIONS_ID_TOKEN_REQUEST_TOKEN",
 ]);
 
 export function buildNpmInstallEnv(
@@ -634,21 +642,46 @@ export async function resolveCfBin(
 	if (!existsSync(cachedPkg)) {
 		mkdirSync(cacheRoot, { recursive: true });
 		const stagingDir = path.join(cacheRoot, `${cacheKey}.tmp-${randomUUID()}`);
+		const stagedPkg = path.join(
+			stagingDir,
+			"node_modules",
+			"cf",
+			"package.json",
+		);
 		try {
 			await installCfIntoDir(stagingDir, spec, npmEnv);
 			try {
 				renameSync(stagingDir, installDir);
 			} catch {
-				// Another step in the same job may have populated installDir first.
-				if (!existsSync(cachedPkg)) {
-					rmSync(installDir, { recursive: true, force: true });
-					renameSync(stagingDir, installDir);
+				// Another step in the same job may have populated installDir first, or
+				// a transient file lock (e.g. Windows Defender) may block renameSync.
+				if (existsSync(cachedPkg)) {
+					try {
+						rmSync(stagingDir, { recursive: true, force: true });
+					} catch {
+						// Best-effort cleanup of unused staging directory.
+					}
 				} else {
-					rmSync(stagingDir, { recursive: true, force: true });
+					try {
+						rmSync(installDir, { recursive: true, force: true });
+						renameSync(stagingDir, installDir);
+					} catch {
+						// Fall back to executing directly from stagingDir and clean it up
+						// after the command finishes.
+						return {
+							binPath: readCfBinFromPackageJson(stagedPkg),
+							disableDelegation: Boolean(cfVersion),
+							cleanupDir: stagingDir,
+						};
+					}
 				}
 			}
 		} catch (error) {
-			rmSync(stagingDir, { recursive: true, force: true });
+			try {
+				rmSync(stagingDir, { recursive: true, force: true });
+			} catch {
+				// Best-effort cleanup on install failure.
+			}
 			throw error;
 		}
 	} else {
@@ -862,13 +895,23 @@ export async function runCf(options: RunCfOptions): Promise<CfResult> {
 	let secretsFile: string | undefined;
 	let cleanupCliDir: string | undefined;
 
-	const cleanupTempFiles = () => {
-		rmSync(outputFile, { force: true });
-		if (secretsFile) {
-			rmSync(secretsFile, { force: true });
+	const safeRemove = (target: string, recursive = false) => {
+		try {
+			rmSync(target, { recursive, force: true });
+		} catch {
+			// Best-effort cleanup; never block deleting other temp files or signal handling.
 		}
+	};
+
+	const cleanupTempFiles = () => {
+		// Delete secrets first so a locked output file (e.g. on Windows or SIGINT)
+		// can never leave plaintext secrets behind on disk.
+		if (secretsFile) {
+			safeRemove(secretsFile);
+		}
+		safeRemove(outputFile);
 		if (cleanupCliDir) {
-			rmSync(cleanupCliDir, { recursive: true, force: true });
+			safeRemove(cleanupCliDir, true);
 		}
 	};
 

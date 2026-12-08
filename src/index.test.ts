@@ -10,7 +10,7 @@ import {
 	run,
 	truncateOutput,
 	type ActionInputs,
-} from "./index";
+} from "./main";
 
 vi.mock("@actions/core", () => ({
 	getInput: vi.fn(),
@@ -27,6 +27,7 @@ vi.mock("@actions/core", () => ({
 vi.mock("@actions/github", () => ({
 	context: {
 		eventName: "push",
+		actor: "octocat",
 		payload: {},
 	},
 }));
@@ -155,6 +156,76 @@ describe("resolveExecutionPlan", () => {
 			{},
 		);
 		expect(plan.skip).toBe(true);
+	});
+
+	it("skips same-repo Dependabot PRs cleanly when no Cloudflare API token is present, but proceeds when a token exists", () => {
+		const byActor = resolveExecutionPlan(
+			baseInputs({ apiToken: "" }),
+			{
+				eventName: "pull_request",
+				actor: "dependabot[bot]",
+				payload: {
+					action: "opened",
+					pull_request: {
+						number: 12,
+						head: { repo: { id: 1, full_name: "org/repo" } },
+					},
+					repository: { id: 1, full_name: "org/repo" },
+				},
+			},
+			{},
+		);
+		expect(byActor).toEqual({
+			skip: true,
+			severity: "notice",
+			reason: expect.stringContaining("Dependabot pull request"),
+		});
+
+		const byPrAuthor = resolveExecutionPlan(
+			baseInputs({ apiToken: "" }),
+			{
+				eventName: "pull_request",
+				actor: "maintainer",
+				payload: {
+					action: "synchronize",
+					pull_request: {
+						number: 12,
+						user: { login: "dependabot[bot]" },
+						head: { repo: { id: 1, full_name: "org/repo" } },
+					},
+					repository: { id: 1, full_name: "org/repo" },
+				},
+			},
+			{},
+		);
+		expect(byPrAuthor).toEqual({
+			skip: true,
+			severity: "notice",
+			reason: expect.stringContaining("Dependabot pull request"),
+		});
+
+		const withToken = resolveExecutionPlan(
+			baseInputs({ apiToken: "dependabot-cf-token" }),
+			{
+				eventName: "pull_request",
+				actor: "dependabot[bot]",
+				payload: {
+					action: "opened",
+					pull_request: {
+						number: 12,
+						user: { login: "dependabot[bot]" },
+						head: { repo: { id: 1, full_name: "org/repo" } },
+					},
+					repository: { id: 1, full_name: "org/repo" },
+				},
+			},
+			{},
+		);
+		expect(withToken).toMatchObject({
+			skip: false,
+			mode: "preview-deploy",
+			previewName: "pr-12",
+		});
 	});
 
 	it("treats deleted fork PRs (head.repo === null) as fork PRs when no token is present", () => {
@@ -396,9 +467,15 @@ describe("run()", () => {
 				`Input does not meet YAML 1.2 "Core Schema" specification: ${name}`,
 			);
 		});
-		(github.context as { eventName: string; payload: unknown }).eventName =
-			"push";
-		(github.context as { eventName: string; payload: unknown }).payload = {};
+		(
+			github.context as { eventName: string; actor: string; payload: unknown }
+		).eventName = "push";
+		(
+			github.context as { eventName: string; actor: string; payload: unknown }
+		).actor = "octocat";
+		(
+			github.context as { eventName: string; actor: string; payload: unknown }
+		).payload = {};
 	});
 
 	it("deploys a preview on PR open, sets outputs, posts comment, and creates preview deployment", async () => {
@@ -624,35 +701,75 @@ describe("run()", () => {
 		expect(core.setFailed).not.toHaveBeenCalled();
 	});
 
-	it("ignores secrets input during automatic PR-close preview deletion", async () => {
-		inputs.secrets = "DATABASE_URL\nAPI_KEY";
-		(github.context as { eventName: string; payload: unknown }).eventName =
-			"pull_request";
-		(github.context as { eventName: string; payload: unknown }).payload = {
-			action: "closed",
+	it("skips Dependabot PRs without a Cloudflare API token and emits a notice", async () => {
+		inputs["api-token"] = "";
+		(
+			github.context as { eventName: string; actor: string; payload: unknown }
+		).eventName = "pull_request";
+		(
+			github.context as { eventName: string; actor: string; payload: unknown }
+		).actor = "dependabot[bot]";
+		(
+			github.context as { eventName: string; actor: string; payload: unknown }
+		).payload = {
+			action: "opened",
 			pull_request: {
-				number: 42,
-				head: { repo: { full_name: "org/repo" } },
+				number: 8,
+				user: { login: "dependabot[bot]" },
+				head: { repo: { id: 1, full_name: "org/repo" } },
 			},
-			repository: { full_name: "org/repo" },
+			repository: { id: 1, full_name: "org/repo" },
 		};
-
-		vi.mocked(cf.runCf).mockResolvedValue({
-			exitCode: 0,
-			stdout: "",
-			stderr: "",
-			entries: [],
-		});
 
 		await run();
 
-		expect(core.setFailed).not.toHaveBeenCalled();
-		expect(cf.runCf).toHaveBeenCalledWith(
-			expect.objectContaining({
-				args: ["previews", "delete", "pr-42", "--force"],
-				secrets: undefined,
-			}),
+		expect(cf.runCf).not.toHaveBeenCalled();
+		expect(core.notice).toHaveBeenCalledWith(
+			expect.stringContaining("Dependabot pull request"),
 		);
+		expect(core.setFailed).not.toHaveBeenCalled();
+	});
+
+	it("ignores secrets input during automatic PR-close preview deletion while still masking env values", async () => {
+		inputs.secrets = "DATABASE_URL\nAPI_KEY";
+		const prevDbUrl = process.env.DATABASE_URL;
+		process.env.DATABASE_URL = "postgres://secret-value";
+		try {
+			(github.context as { eventName: string; payload: unknown }).eventName =
+				"pull_request";
+			(github.context as { eventName: string; payload: unknown }).payload = {
+				action: "closed",
+				pull_request: {
+					number: 42,
+					head: { repo: { full_name: "org/repo" } },
+				},
+				repository: { full_name: "org/repo" },
+			};
+
+			vi.mocked(cf.runCf).mockResolvedValue({
+				exitCode: 0,
+				stdout: "",
+				stderr: "",
+				entries: [],
+			});
+
+			await run();
+
+			expect(core.setSecret).toHaveBeenCalledWith("postgres://secret-value");
+			expect(core.setFailed).not.toHaveBeenCalled();
+			expect(cf.runCf).toHaveBeenCalledWith(
+				expect.objectContaining({
+					args: ["previews", "delete", "pr-42", "--force"],
+					secrets: undefined,
+				}),
+			);
+		} finally {
+			if (prevDbUrl === undefined) {
+				delete process.env.DATABASE_URL;
+			} else {
+				process.env.DATABASE_URL = prevDbUrl;
+			}
+		}
 	});
 
 	it("passes secrets through when explicit command is given so unsupported commands still fail", async () => {
